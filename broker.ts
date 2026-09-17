@@ -45,7 +45,8 @@ import type {
 const PORT = parseInt(process.env.CLAUDE_PEERS_PORT ?? "7899", 10);
 // Where the SESSION-facing API listens. 127.0.0.1 is the local-first default; a node that
 // still serves other machines' sessions during a rollout (the old hub) may set 0.0.0.0.
-const LOCAL_BIND = process.env.CLAUDE_PEERS_LOCAL_BIND ?? "127.0.0.1";
+// CLAUDE_PEERS_HOST is the name ALPHA's existing LaunchAgent already sets; keep it as an alias.
+const LOCAL_BIND = process.env.CLAUDE_PEERS_LOCAL_BIND ?? process.env.CLAUDE_PEERS_HOST ?? "127.0.0.1";
 const DB_PATH = process.env.CLAUDE_PEERS_DB ?? `${process.env.HOME}/.claude-peers.db`;
 
 // --- Mesh configuration ---
