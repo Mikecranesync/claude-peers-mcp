@@ -20,6 +20,7 @@
  *   CLAUDE_PEERS_MESH=0|1  CLAUDE_PEERS_NODE  CLAUDE_PEERS_SECRET
  *   CLAUDE_PEERS_MESH_BIND  CLAUDE_PEERS_MESH_PORT  CLAUDE_PEERS_SIBLINGS=host[:port],…
  *   CLAUDE_PEERS_MESH_CONFIG=<path>  CLAUDE_PEERS_TAILSCALE=<tailscale binary>
+ *   CLAUDE_PEERS_LOCAL_BIND=127.0.0.1|0.0.0.0 (session API bind; 0.0.0.0 only while other nodes still point here)
  *
  * Auto-launched by the MCP server if not already running. Run directly: bun broker.ts
  */
@@ -42,6 +43,9 @@ import type {
 } from "./shared/types.ts";
 
 const PORT = parseInt(process.env.CLAUDE_PEERS_PORT ?? "7899", 10);
+// Where the SESSION-facing API listens. 127.0.0.1 is the local-first default; a node that
+// still serves other machines' sessions during a rollout (the old hub) may set 0.0.0.0.
+const LOCAL_BIND = process.env.CLAUDE_PEERS_LOCAL_BIND ?? "127.0.0.1";
 const DB_PATH = process.env.CLAUDE_PEERS_DB ?? `${process.env.HOME}/.claude-peers.db`;
 
 // --- Mesh configuration ---
@@ -480,10 +484,13 @@ async function localFetch(req: Request): Promise<Response> {
   }
 }
 
-Bun.serve({ port: PORT, hostname: "127.0.0.1", fetch: localFetch });
-console.error(`[claude-peers broker] listening on 127.0.0.1:${PORT} (db: ${DB_PATH})`);
+Bun.serve({ port: PORT, hostname: LOCAL_BIND, fetch: localFetch });
+console.error(`[claude-peers broker] listening on ${LOCAL_BIND}:${PORT} (db: ${DB_PATH})`);
 
-if (mesh && !(mesh.bind === "127.0.0.1" && mesh.port === PORT)) {
+// The local listener already routes /mesh/* (with auth), so when it covers the mesh
+// address — same port and either the same bind or a wildcard bind — do not open a second one.
+const meshSharesLocal = !!mesh && mesh.port === PORT && (mesh.bind === LOCAL_BIND || LOCAL_BIND === "0.0.0.0");
+if (mesh && !meshSharesLocal) {
   // The mesh listener answers ONLY authenticated /mesh/* plus an unauthenticated /health.
   Bun.serve({
     port: mesh.port,
@@ -497,5 +504,5 @@ if (mesh && !(mesh.bind === "127.0.0.1" && mesh.port === PORT)) {
   });
   console.error(`[claude-peers broker] mesh node "${mesh.node}" listening on ${mesh.bind}:${mesh.port}; siblings: ${mesh.siblings.join(", ") || "(discovery only)"}`);
 } else if (mesh) {
-  console.error(`[claude-peers broker] mesh node "${mesh.node}" sharing the local listener (${mesh.bind}:${mesh.port})`);
+  console.error(`[claude-peers broker] mesh node "${mesh.node}" sharing the local listener (${LOCAL_BIND}:${PORT}); siblings: ${mesh.siblings.join(", ") || "(discovery only)"}`);
 }
