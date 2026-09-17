@@ -35,7 +35,8 @@ import {
 // --- Configuration ---
 
 const BROKER_PORT = parseInt(process.env.CLAUDE_PEERS_PORT ?? "7899", 10);
-const BROKER_URL = `http://127.0.0.1:${BROKER_PORT}`;
+const BROKER_HOST = process.env.CLAUDE_PEERS_BROKER_HOST ?? "127.0.0.1";
+const BROKER_URL = `http://${BROKER_HOST}:${BROKER_PORT}`;
 const POLL_INTERVAL_MS = 1000;
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const BROKER_SCRIPT = new URL("./broker.ts", import.meta.url).pathname;
@@ -303,7 +304,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         };
       }
       try {
-        const result = await brokerFetch<{ ok: boolean; error?: string }>("/send-message", {
+        const result = await brokerFetch<{ ok: boolean; error?: string; queued?: boolean }>("/send-message", {
           from_id: myId,
           to_id,
           text: message,
@@ -312,6 +313,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           return {
             content: [{ type: "text" as const, text: `Failed to send: ${result.error}` }],
             isError: true,
+          };
+        }
+        if (result.queued) {
+          // Mesh store-and-forward: the peer's node is not reachable right now. The
+          // broker retries until it is; the message is durable, not delivered.
+          return {
+            content: [{ type: "text" as const, text: `Message queued for peer ${to_id} — its node is not reachable right now; the broker will deliver it when the node answers.` }],
           };
         }
         return {
