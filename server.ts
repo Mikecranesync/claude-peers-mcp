@@ -137,6 +137,19 @@ function getTty(): string | null {
 // --- State ---
 
 let myId: PeerId | null = null;
+// Messages the poll loop pulled from the broker but the client may not have shown: Claude Code
+// only renders notifications/claude/channel when launched with
+// `--dangerously-load-development-channels server:claude-peers`. Without it the push is silently
+// discarded and the broker has already marked the row delivered — the message is LOST. So every
+// pushed message is also kept here until check_messages hands it over (fix 2026-09-19, CHARLIE).
+const undelivered: Message[] = [];
+const UNDELIVERED_MAX = 500;
+function clientHasChannel(): boolean {
+  const caps = (mcp as unknown as { getClientCapabilities?: () => Record<string, unknown> | undefined })
+    .getClientCapabilities?.();
+  const exp = (caps?.experimental ?? {}) as Record<string, unknown>;
+  return "claude/channel" in exp;
+}
 let myCwd = process.cwd();
 let myGitRoot: string | null = null;
 
@@ -373,6 +386,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       try {
         const result = await brokerFetch<PollMessagesResponse>("/poll-messages", { id: myId });
+        result.messages = [...undelivered.splice(0), ...result.messages];
         if (result.messages.length === 0) {
           return {
             content: [{ type: "text" as const, text: "No new messages." }],
@@ -449,6 +463,11 @@ async function pollAndPushMessages() {
       });
 
       log(`Pushed message from ${msg.from_id}: ${msg.text.slice(0, 80)}`);
+      if (!clientHasChannel()) {
+        undelivered.push(msg);
+        if (undelivered.length > UNDELIVERED_MAX) undelivered.shift();
+        log(`Client has no claude/channel capability — buffered for check_messages (${undelivered.length} pending)`);
+      }
     }
   } catch (e) {
     // Broker might be down temporarily, don't crash
