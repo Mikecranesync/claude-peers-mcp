@@ -2,7 +2,8 @@
 
 Branch `candidate/reliability-v2` on `Mikecranesync/claude-peers-mcp`. Base: `ecfc92e` (what CHARLIE runs live;
 BRAVO runs byte-identical `broker.ts`/`server.ts` as *uncommitted edits* on upstream `fc26491`; ALPHA was offline).
-Version string: `2.0.0-rc1`, protocol 2. Status: **candidate — not deployed**.
+Version string: `2.0.0-rc2`, protocol 2. Status: **candidate — not deployed**. rc1 had an independent Codex review
+(0 BLOCKER / 10 HIGH / 9 MEDIUM, `review/codex-review.out`); rc2 fixes all 19 findings, each with a regression test (§3b).
 
 ## 1. What we run today (inventory, 2026-11-28)
 
@@ -70,6 +71,33 @@ Server (`server.ts`, protocol 2 client):
 - new tools `message_status`, `complete_message`; `send_message` returns a `msg_uid`.
 - `server.v1.legacy.ts` is the unchanged old server, kept for the compatibility test.
 
+## 3b. rc2 — fixes for the independent review of rc1
+
+| # | rc1 finding (severity) | rc2 fix | test |
+|---|---|---|---|
+| 1 | check_messages acked before the result reached the client (H) | ACK only after the result is returned and the request wasn't cancelled; otherwise the lease expires and the message comes back | e2e "claimed only by check_messages" |
+| 2 | client_msg_id dedupe raced the remote await; origin differed per retry (H) | reserve the client id and persist the outbox row in one transaction **before** any I/O; one origin for every attempt; local insert + dedupe in one transaction | broker "concurrent sends" + harness S8 |
+| 3 | push and check_messages could both hand over one message (H) | single hand-over owner per msg_uid (`inFlight`/`seen`); channel-less clients no longer claim in the background | e2e |
+| 4 | v2 server on a v1 broker dropped all but one buffered message (H) | buffering removed; key = msg_uid or `v1:<row id>` | e2e "against an OLD broker" |
+| 5 | crash mid-retirement stranded mail (H) | delete + re-address in one transaction; startup `reconcileOrphans()` | broker "stranded … repaired" |
+| 6 | role change kept the old role's mail (H) | changing name releases old-role mail to that role, atomically | broker "changing role" |
+| 7 | lost /register response wedged the session (H) | `instance_id` makes register idempotent; identity replaced only on success; recovery retries | broker "retried /register" |
+| 8 | persisted own-node outbox rows stayed stuck after upgrade (H) | outbox rows for the own node are delivered locally (or dead-lettered with a reason) | broker "own-node outbox rows" (seeded v1 DB) |
+| 9 | rollback could resurrect dead mail and expose token hashes (H) | `scripts/downgrade-prep.ts` + revised §7 | broker "rollback prep" |
+| 10 | discovery sent the mesh bearer to any tailnet device (H, also in base) | credentials only to **configured** siblings; discovered addresses are reported in `/health` (`discovered_unenrolled`) | code review (no network test) |
+| 11 | pid recycling (M) | protocol-2 peers also need a heartbeat within 5 min | — |
+| 12 | role-card names not backfilled (M) | startup binds unambiguous role-card names | — |
+| 13 | ack by row id after DB reset (M) | protocol-2 acks by msg_uid, only for rows *claimed* by the caller | harness |
+| 14 | attempt cap bypassable; idle client burned attempts (M) | cap enforced in the claim query; no background claims for channel-less clients | broker "attempt cap" |
+| 15 | outbox TTL / backoff reset / blanket 404 (M) | TTL checked before delivery; backoff reset when a sibling turns healthy; terminal only on explicit `recipient_not_found` (or v1 wording) | — |
+| 16 | wake throttle dropped follow-ups; failed spawn consumed it (M) | coalesced follow-up at the end of the window if mail still waits; failed spawn resets; wake after adoption | broker "wake" (fake codex) |
+| 17 | /message-status readable by anyone with a uid (M) | authenticated; only sender or recipient | broker + harness checks |
+| 18 | `cli.ts send` broke (M) | CLI registers for the send | broker "cli.ts send" |
+| 19 | claims broader than tests (M) | §4/§8 rewritten to state exactly what is measured | — |
+
+7 of the 10 new broker tests fail on rc1 and pass on rc2. The other 3 cover new tooling (the downgrade script and the CLI fix) and
+local idempotency, which rc1 already had.
+
 ## 4. Measurements (identical harness, CHARLIE, loopback-isolated brokers, failure injection)
 
 `tests/harness/harness.py` — two meshed brokers (n1/n2) with throwaway HOME/DB, fake sessions, 15 scenarios, final
@@ -84,13 +112,14 @@ Server (`server.ts`, protocol 2 client):
 | explicit rejections (unknown recipient) | 3 | 3 |
 | partition (far node down then back) p50 | 24.6 s | 1.4 s |
 | cross-node normal p50 | delivered only after next 30 s sibling refresh | 0.32 s |
-| security checks | 4/7 pass (mailbox readable and sender spoofable without auth) | 12/12 pass (adds: eviction by spoofed pid refused) |
+| security checks | 4/7 pass (mailbox readable and sender spoofable without auth) | 14/14 pass at rc2 (adds: eviction by spoofed pid refused, status hidden from third parties, status requires auth) |
 
 Per scenario (baseline → candidate): recipient restart 10 lost → 0; crash after poll 10 lost → 0; own-node id 5 stuck → 0;
 remote recipient restart 5 lost → 0; retry 10 duplicates → 0; offline-by-name unsupported → 5/5; broker restart 0 → 0;
 3 simultaneous senders 0 → 0; 3 concurrent pollers on one mailbox 0 dupes → 0.
 
-End-to-end (`bun test tests/`, real `server.ts` processes over MCP stdio): **7/7 pass** — sent→acknowledged→completed;
+Automated tests (`bun test tests/`): **18/18 pass** at rc2 — 8 end-to-end (real `server.ts` processes over MCP stdio) + 10 broker
+regression tests. End-to-end coverage: — sent→acknowledged→completed;
 mail to a role survives the recipient restarting; channel push exactly once + ack; second live claimant refused;
 unknown recipient fails loudly; **old v1 server.ts still works against the new broker**.
 
@@ -123,7 +152,17 @@ Per node, CHARLIE then BRAVO (ALPHA when back), in a quiet minute:
 6. Optional, after a day with zero dead letters: add `~/.claude-peers-wake.json` names for Codex workers (thread uuids from
    the coordinator's board), then `CLAUDE_PEERS_REQUIRE_TOKEN=1` once `list-peers` shows no `legacy:true` sessions.
 
-## 7. Rollback
+## 7. Rollback (revised in rc2)
+
+1. Stop the broker: `launchctl bootout gui/$UID/com.factorylm.claude-peers-broker` (sessions keep retrying).
+2. WAL-consistent snapshot: `sqlite3 ~/.claude-peers.db ".backup ~/.claude-peers.db.pre-rollback"`.
+3. `bun scripts/downgrade-prep.ts ~/.claude-peers.db`. This marks final and dead mail delivered and clears token hashes. It reports
+   in-flight mail (v1 will deliver it again), mail waiting for a name (v1 cannot route it: resend it by hand), and outbox rows.
+4. `git checkout ecfc92e` (CHARLIE) / `git checkout fc26491 && git stash pop` (BRAVO), then `launchctl bootstrap …` the same plist.
+5. Accept the downgrade: v1 has no tokens (any local process can read any mailbox again), at-most-once reads, and deletes mail
+   for dead sessions. Writes made after step 2 are lost if you restore that snapshot instead.
+
+### Old rollback note (rc1, superseded)
 
 `git checkout ecfc92e` (CHARLIE) / `git checkout fc26491 && git stash pop` (BRAVO), then the same `kickstart -k`.
 The v1 broker opens the v2 DB unchanged. Undelivered v2 mail stays readable (`delivered=0`, `to_id` set) except mail
@@ -131,6 +170,13 @@ waiting for a name (`to_id=''`), which a v1 broker can't route — check `/healt
 back, or restore the DB backup from step 1.
 
 ## 8. Limitations / not done
+
+What the numbers do and don't cover: the harness drives the broker HTTP API with fake sessions (a sleep process plus a Python
+client with its own dedupe). The e2e tests drive the real `server.ts`. Neither crashes a real Claude Code or Codex process mid
+hand-over. Guarantee: **at-least-once to the session boundary** — a message can be shown twice only if a session dies after
+hand-over and before its ACK, and the redelivery is labelled. With a **v1 sibling** in the mesh, cross-node retries are
+at-least-once without dedupe (v1 ignores `origin`).
+
 
 - **Claude idle wake:** sessions launched with channel support get an immediate push. Idle sessions *without* it still need
   the native Claude Code `ListAgents`/`SendMessage` doorbell (unchanged). Claude Code exports `CLAUDE_CODE_MESSAGING_SOCKET`

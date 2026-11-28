@@ -1,17 +1,18 @@
 #!/usr/bin/env bun
 /**
- * claude-peers MCP server — PROTOCOL 2 client (reliability candidate).
+ * claude-peers MCP server — PROTOCOL 2 client (reliability candidate, rc2).
  *
  * One per Claude Code / Codex session (stdio MCP). Talks to the local broker.
- * Changes vs the v1 fleet server:
- *   - registers as protocol 2 and keeps a per-session token (mailbox reads, acks and sends need it);
- *   - binds a stable NAME (env CLAUDE_PEERS_NAME, or the role card `name=<slug>` in set_summary) so
- *     mail addressed to `name:<slug>` survives this session restarting;
- *   - at-least-once inbound: poll claims, the server ACKs only after the message has been handed to the
- *     agent (channel push to a channel-capable client, or check_messages); duplicates are suppressed by
- *     msg_uid; sends carry a client_msg_id and are retried idempotently on network errors;
- *   - tools: message_status (SENT/DELIVERED/ACKNOWLEDGED/COMPLETED/DEAD) and complete_message;
- *   - re-registers (same name) if the broker forgot this session (e.g. its DB was reset).
+ *
+ * Delivery contract (at-least-once to the session boundary):
+ *   - Channel-capable clients: a background loop claims mail and pushes it; it is ACKed (by msg_uid) only after the
+ *     notification was written to the MCP transport.
+ *   - Clients without channel push: NO background claiming. Mail is claimed only when the agent calls
+ *     check_messages, and ACKed after the tool result has been handed back (skipped if the request was cancelled).
+ *   - If the session dies between hand-over and ACK, the lease expires and the role's next session gets it again
+ *     (same msg_uid, marked as a redelivery). Within one process, a msg_uid is handed over at most once.
+ *   - Registration is idempotent (instance_id); the active identity is replaced only after a successful response,
+ *     and recovery retries with backoff.
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -27,8 +28,10 @@ const POLL_INTERVAL_MS = parseInt(process.env.CLAUDE_PEERS_POLL_MS ?? "1000", 10
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const BROKER_SCRIPT = new URL("./broker.ts", import.meta.url).pathname;
 const SEEN_MAX = 5000;
+const INSTANCE_ID = randomUUID(); // stable for this process: makes a retried /register idempotent
 
-type InMsg = { id: number; msg_uid: string; from_id: string; to_name?: string | null; text: string; sent_at: string; attempt?: number };
+type InMsg = { id: number; msg_uid?: string; from_id: string; to_name?: string | null; text: string; sent_at: string; attempt?: number };
+const keyOf = (m: InMsg) => m.msg_uid ?? `v1:${m.id}`; // v1 brokers send no msg_uid
 
 let myId: string | null = null;
 let myToken: string | null = null;
@@ -37,47 +40,45 @@ let myCwd = process.cwd();
 let myGitRoot: string | null = null;
 let myTty: string | null = null;
 let mySummary = "";
-const seen = new Set<string>();     // msg_uids already handed to the agent (duplicate suppression)
-const buffered: InMsg[] = [];        // claimed but not yet handed over (client without channel push)
+const seen = new Set<string>();      // handed to the agent by THIS process (never hand over twice)
+const inFlight = new Set<string>();  // currently being handed over by one path (push or check_messages)
 
 function log(msg: string) { console.error(`[claude-peers] ${msg}`); }
-
 class BrokerError extends Error { constructor(public status: number, msg: string) { super(msg); } }
 
+async function rawFetch<T>(path: string, body: Record<string, unknown>, token: string | null): Promise<T> {
+  const res = await fetch(`${BROKER_URL}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(token ? { ...body, token } : body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const text = await res.text();
+  let json: any = {};
+  try { json = text ? JSON.parse(text) : {}; } catch { json = { error: text }; }
+  if (!res.ok) throw new BrokerError(res.status, `Broker error (${path}): ${res.status} ${json?.error ?? text}`);
+  return json as T;
+}
+
+/** Authenticated call as this session. Network errors retry (callers pass idempotent bodies); if the broker no longer
+ *  knows this session, re-register once and retry with the new identity. */
 async function brokerFetch<T>(path: string, body: Record<string, unknown>, opts: { auth?: boolean; retries?: number } = {}): Promise<T> {
   const auth = opts.auth !== false;
-  const retries = opts.retries ?? 0;
   let reRegistered = false;
   let lastErr: unknown;
-  for (let attempt = 0; attempt <= retries + (reRegistered ? 1 : 0); attempt++) {
-    // Rebuild every attempt: after a re-registration our id and token are new.
+  for (let attempt = 0; attempt <= (opts.retries ?? 0) + (reRegistered ? 1 : 0); attempt++) {
     const b: Record<string, unknown> = { ...body };
-    if (auth && reRegistered) { if ("id" in b) b.id = myId; if ("from_id" in b) b.from_id = myId; }
-    if (auth && myId) b.token = myToken ?? undefined;
+    if (auth) { if ("id" in b) b.id = myId; if ("from_id" in b) b.from_id = myId; }
     try {
-      const res = await fetch(`${BROKER_URL}${path}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...(auth && myToken ? { Authorization: `Bearer ${myToken}` } : {}) },
-        body: JSON.stringify(b),
-        signal: AbortSignal.timeout(10_000),
-      });
-      const text = await res.text();
-      let json: any = {};
-      try { json = text ? JSON.parse(text) : {}; } catch { json = { error: text }; }
-      if (!res.ok) throw new BrokerError(res.status, `Broker error (${path}): ${res.status} ${json?.error ?? text}`);
-      return json as T;
+      return await rawFetch<T>(path, b, auth ? myToken : null);
     } catch (e) {
       lastErr = e;
       if (e instanceof BrokerError) {
         const aboutMe = !!myId && (e.message.includes(`Peer ${myId} not found`) || e.message.includes(`peer token required for ${myId}`));
-        if ((e.status === 403 || e.status === 404) && aboutMe && path !== "/register" && auth && !reRegistered) {
-          await reRegister(`broker answered ${e.status} on ${path}`);
-          reRegistered = true;
-          continue;
-        }
+        if (auth && aboutMe && !reRegistered) { await reRegister(`broker answered ${e.status} on ${path}`); reRegistered = true; continue; }
         throw e;
       }
-      await new Promise((r) => setTimeout(r, 300 * (attempt + 1))); // network error: idempotent retry
+      await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
     }
   }
   throw lastErr;
@@ -86,19 +87,14 @@ async function brokerFetch<T>(path: string, body: Record<string, unknown>, opts:
 async function isBrokerAlive(): Promise<boolean> {
   try { return (await fetch(`${BROKER_URL}/health`, { signal: AbortSignal.timeout(2000) })).ok; } catch { return false; }
 }
-
 async function ensureBroker(): Promise<void> {
   if (await isBrokerAlive()) return;
   log("Starting broker daemon...");
   const proc = Bun.spawn([process.execPath, BROKER_SCRIPT], { stdio: ["ignore", "ignore", "inherit"] });
   proc.unref();
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 200));
-    if (await isBrokerAlive()) return;
-  }
+  for (let i = 0; i < 30; i++) { await new Promise((r) => setTimeout(r, 200)); if (await isBrokerAlive()) return; }
   throw new Error("Failed to start broker daemon after 6 seconds");
 }
-
 async function getGitRoot(cwd: string): Promise<string | null> {
   try {
     const proc = Bun.spawn(["git", "rev-parse", "--show-toplevel"], { cwd, stdout: "pipe", stderr: "ignore" });
@@ -106,63 +102,82 @@ async function getGitRoot(cwd: string): Promise<string | null> {
     return (await proc.exited) === 0 ? text.trim() : null;
   } catch { return null; }
 }
-
 function getTty(): string | null {
   try {
-    const proc = Bun.spawnSync(["ps", "-o", "tty=", "-p", String(process.ppid)]);
-    const tty = new TextDecoder().decode(proc.stdout).trim();
+    const tty = new TextDecoder().decode(Bun.spawnSync(["ps", "-o", "tty=", "-p", String(process.ppid)]).stdout).trim();
     return tty && tty !== "?" && tty !== "??" ? tty : null;
   } catch { return null; }
 }
 
-let registering: Promise<void> | null = null;
-async function register(priorToken: string | null = null): Promise<void> {
-  const reg = await brokerFetch<{ id: string; token: string | null; name: string | null; name_error?: string; protocol?: number }>(
-    "/register", { pid: process.pid, cwd: myCwd, git_root: myGitRoot, tty: myTty, summary: mySummary, protocol: 2, name: myName ?? undefined,
-      token: priorToken ?? undefined },
-    { auth: false, retries: 3 });
-  myId = reg.id;
-  myToken = reg.token;
-  if (reg.name) myName = reg.name;
-  if (reg.name_error) log(`name not bound: ${reg.name_error}`);
-  if (!reg.token) log("WARNING: broker is protocol 1 — running without tokens/acks (old broker)");
-  log(`Registered as peer ${myId}${myName ? ` (name ${myName})` : ""}`);
+/** Register; replaces the active identity only on success. Retries are idempotent via INSTANCE_ID. */
+async function register(): Promise<void> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const reg = await rawFetch<{ id: string; token: string | null; name: string | null; name_error?: string }>("/register", {
+        pid: process.pid, cwd: myCwd, git_root: myGitRoot, tty: myTty, summary: mySummary, protocol: 2,
+        name: myName ?? undefined, instance_id: INSTANCE_ID, ...(myToken ? { token: myToken } : {}),
+      }, null);
+      myId = reg.id; myToken = reg.token;
+      if (reg.name) myName = reg.name;
+      if (reg.name_error) log(`name not bound: ${reg.name_error}`);
+      if (!reg.token) log("WARNING: broker is protocol 1 — running without tokens/acks (old broker)");
+      log(`Registered as peer ${myId}${myName ? ` (name ${myName})` : ""}`);
+      return;
+    } catch (e) {
+      lastErr = e;
+      await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
+    }
+  }
+  throw lastErr;
 }
+let registering: Promise<void> | null = null;
 async function reRegister(why: string) {
-  if (!registering) registering = (async () => { log(`re-registering: ${why}`); const prior = myToken; myId = null; myToken = null; await register(prior); })()
-    .finally(() => { registering = null; });
+  if (!registering) {
+    log(`re-registering: ${why}`);
+    registering = register().catch((e) => {
+      log(`re-registration failed, retrying in 30 s: ${String(e)}`);
+      setTimeout(() => void reRegister("retry after failure"), 30_000);
+    }).finally(() => { registering = null; });
+  }
   await registering;
 }
 
 function clientHasChannel(): boolean {
   const caps = (mcp as unknown as { getClientCapabilities?: () => Record<string, unknown> | undefined }).getClientCapabilities?.();
-  const exp = (caps?.experimental ?? {}) as Record<string, unknown>;
-  return "claude/channel" in exp;
+  return "claude/channel" in ((caps?.experimental ?? {}) as Record<string, unknown>);
 }
 
-async function ack(ids: (number | string)[]) {
-  if (!ids.length || !myToken) return;
-  try { await brokerFetch("/ack", { id: myId, msg_ids: ids }, { retries: 2 }); }
-  catch (e) { log(`ack failed (will be redelivered and de-duplicated): ${String(e)}`); }
+async function ack(msgs: InMsg[]) {
+  const uids = msgs.map((m) => m.msg_uid).filter((u): u is string => !!u);
+  if (!uids.length || !myToken) return; // v1 broker: rows were marked delivered at poll
+  try { await brokerFetch("/ack", { id: myId, msg_ids: uids }, { retries: 2 }); }
+  catch (e) { log(`ack failed (lease will expire; redelivery is suppressed in this process): ${String(e)}`); }
 }
 
-/** Returns only messages not seen before; remembers them. */
-function fresh(msgs: InMsg[]): InMsg[] {
-  const out: InMsg[] = [];
+/** Take ownership of messages for hand-over: skips ones already shown or being shown by the other path. */
+function takeOwnership(msgs: InMsg[]): { mine: InMsg[]; dupes: InMsg[] } {
+  const mine: InMsg[] = [], dupes: InMsg[] = [];
   for (const m of msgs) {
-    const key = m.msg_uid ?? String(m.id);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (seen.size > SEEN_MAX) seen.delete(seen.values().next().value as string);
-    out.push(m);
+    const k = keyOf(m);
+    if (seen.has(k)) dupes.push(m);
+    else if (!inFlight.has(k)) { inFlight.add(k); mine.push(m); }
   }
-  return out;
+  return { mine, dupes };
 }
+function markShown(msgs: InMsg[]) {
+  for (const m of msgs) {
+    const k = keyOf(m);
+    inFlight.delete(k); seen.add(k);
+    if (seen.size > SEEN_MAX) seen.delete(seen.values().next().value as string);
+  }
+}
+function release(msgs: InMsg[]) { for (const m of msgs) inFlight.delete(keyOf(m)); }
 
 // --- MCP ---
 
 const mcp = new Server(
-  { name: "claude-peers", version: "2.0.0-rc1" },
+  { name: "claude-peers", version: "2.0.0-rc2" },
   {
     capabilities: { experimental: { "claude/channel": {} }, tools: {} },
     instructions: `You are connected to the claude-peers network (Claude Code and Codex sessions on this and other fleet machines).
@@ -171,7 +186,7 @@ When you receive a <channel source="claude-peers" ...> message, RESPOND IMMEDIAT
 
 Addressing: a peer id ("abcd1234"), a peer on another machine ("abcd1234@bravo"), or a stable role name ("name:mira-sprint-coordinator", optionally "@node"). Prefer names: mail to a name waits for that role's next session if the current one restarts.
 
-Delivery is tracked: send_message returns a msg_uid; message_status shows SENT → DELIVERED → ACKNOWLEDGED → COMPLETED (or DEAD with a reason). When you finish the work a message asked for, call complete_message with its msg_uid.
+Delivery is tracked: send_message returns a msg_uid; message_status shows SENT → DELIVERED → ACKNOWLEDGED → COMPLETED (or DEAD with a reason). When you finish the work a message asked for, call complete_message with its msg_uid. A message marked "redelivery" may already have been shown to a previous session of your role — check before redoing work.
 
 Tools: list_peers, send_message, set_summary, check_messages, message_status, complete_message.
 Put your role card in set_summary, including "name=<slug>", so others can address you by name.`,
@@ -186,20 +201,20 @@ const TOOLS = [
       message: { type: "string" as const } }, required: ["to_id", "message"] } },
   { name: "set_summary", description: "Set your status/role card (visible to peers). Include name=<slug> to claim a stable name.",
     inputSchema: { type: "object" as const, properties: { summary: { type: "string" as const } }, required: ["summary"] } },
-  { name: "check_messages", description: "Fetch new messages (normally pushed automatically). Each shows its msg_uid.",
+  { name: "check_messages", description: "Fetch new messages (pushed automatically when your client supports it). Each shows its msg_uid.",
     inputSchema: { type: "object" as const, properties: {} } },
-  { name: "message_status", description: "Delivery state of messages you sent: sent, delivered, acknowledged, completed, queued_remote, forwarded, dead (+reason).",
+  { name: "message_status", description: "Delivery state of messages you sent or received: sent, delivered, acknowledged, completed, queued_remote, forwarded, dead (+reason).",
     inputSchema: { type: "object" as const, properties: { msg_uids: { type: "array" as const, items: { type: "string" as const } } }, required: ["msg_uids"] } },
   { name: "complete_message", description: "Mark a message you received as COMPLETED (the work it asked for is done). The sender can see this via message_status.",
     inputSchema: { type: "object" as const, properties: { msg_uid: { type: "string" as const }, note: { type: "string" as const } }, required: ["msg_uid"] } },
 ];
 
 const text = (t: string, isError = false) => ({ content: [{ type: "text" as const, text: t }], ...(isError ? { isError: true } : {}) });
-const fmt = (m: InMsg) => `From ${m.from_id} (${m.sent_at}) [msg_uid ${m.msg_uid}]${m.attempt && m.attempt > 1 ? ` (redelivery #${m.attempt})` : ""}:\n${m.text}`;
+const fmt = (m: InMsg) => `From ${m.from_id} (${m.sent_at}) [msg_uid ${keyOf(m)}]${m.attempt && m.attempt > 1 ? ` (redelivery #${m.attempt} — may already have been shown to an earlier session of this role)` : ""}:\n${m.text}`;
 
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
-mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
+mcp.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
   const { name, arguments: args } = req.params as { name: string; arguments: any };
   if (!myId && name !== "list_peers") return text("Not registered with broker yet", true);
   try {
@@ -212,6 +227,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           .filter(Boolean).join("\n  ")).join("\n\n"));
       }
       case "send_message": {
+        // one client_msg_id per tool call: every retry below reuses it, so the broker sends it at most once
         const r = await brokerFetch<any>("/send-message", { from_id: myId, to_id: args.to_id, text: args.message, client_msg_id: randomUUID() }, { retries: 3 });
         if (!r.ok) return text(`Failed to send: ${r.error}`, true);
         const how: Record<string, string> = {
@@ -229,15 +245,17 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       case "check_messages": {
         const polled = await brokerFetch<{ messages: InMsg[] }>("/poll-messages", { id: myId });
-        const held = buffered.splice(0);
-        // Buffered and freshly polled mail both pass the same dedupe, and BOTH get acked now that they are handed over.
-        const all = fresh([...held, ...polled.messages]);
-        await ack([...new Set([...held, ...polled.messages].map((m) => m.id))]);
-        if (!all.length) return text("No new messages.");
-        return text(`${all.length} new message(s):\n\n${all.map(fmt).join("\n\n---\n\n")}`);
+        const { mine, dupes } = takeOwnership(polled.messages);
+        if (dupes.length) void ack(dupes); // already shown in this process: confirm, never show twice
+        if (!mine.length) return text("No new messages.");
+        markShown(mine);
+        // ACK after the result has been handed back to the client; skip if the request was cancelled
+        // (the lease then expires and the mail comes back).
+        setTimeout(() => { if (!extra?.signal?.aborted) void ack(mine); else { for (const m of mine) seen.delete(keyOf(m)); } }, 250);
+        return text(`${mine.length} new message(s):\n\n${mine.map(fmt).join("\n\n---\n\n")}`);
       }
       case "message_status": {
-        const r = await brokerFetch<{ statuses: any[] }>("/message-status", { msg_ids: args.msg_uids ?? [] }, { auth: false });
+        const r = await brokerFetch<{ statuses: any[] }>("/message-status", { id: myId, msg_ids: args.msg_uids ?? [] });
         return text(r.statuses.map((s) => `${s.msg_uid}: ${String(s.status).toUpperCase()}${s.node ? ` @${s.node}` : ""}${s.detail ? ` — ${s.detail}` : ""}${s.at ? ` (${s.at})` : ""}`).join("\n"));
       }
       case "complete_message": {
@@ -252,36 +270,34 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 });
 
-// --- Inbound loop: claim → hand over → ack ---
+// --- Background push (channel-capable clients only): claim → push → ack ---
 
 let polling = false;
 async function pollAndPush() {
-  if (!myId || polling) return;
+  if (!myId || polling || !clientHasChannel()) return; // channel-less: claim only in check_messages
   polling = true;
   try {
     const r = await brokerFetch<{ messages: InMsg[] }>("/poll-messages", { id: myId });
     if (!r.messages.length) return;
-    const handedOver: number[] = [];
-    const channel = clientHasChannel();
-    for (const m of r.messages) {
-      if (seen.has(m.msg_uid ?? String(m.id))) { handedOver.push(m.id); continue; } // duplicate: ack, do not show again
-      if (!channel) {
-        // no channel push: keep the claim alive by not acking; check_messages hands it over and acks
-        if (!buffered.some((b) => b.msg_uid === m.msg_uid)) buffered.push(m);
-        continue;
-      }
-      let fromSummary = "";
+    const { mine, dupes } = takeOwnership(r.messages);
+    if (dupes.length) await ack(dupes);
+    let fromSummaries = new Map<string, string>();
+    try {
+      const peers = await brokerFetch<any[]>("/list-peers", { scope: "machine", cwd: myCwd, git_root: myGitRoot }, { auth: false });
+      fromSummaries = new Map(peers.map((p) => [p.id, p.summary ?? ""]));
+    } catch { /* non-critical */ }
+    for (const m of mine) {
       try {
-        const peers = await brokerFetch<any[]>("/list-peers", { scope: "machine", cwd: myCwd, git_root: myGitRoot }, { auth: false });
-        fromSummary = peers.find((p) => p.id === m.from_id)?.summary ?? "";
-      } catch { /* non-critical */ }
-      await mcp.notification({ method: "notifications/claude/channel",
-        params: { content: m.text, meta: { from_id: m.from_id, from_summary: fromSummary, sent_at: m.sent_at, msg_uid: m.msg_uid } } });
-      fresh([m]);
-      handedOver.push(m.id);
-      log(`Pushed ${m.msg_uid} from ${m.from_id}`);
+        await mcp.notification({ method: "notifications/claude/channel",
+          params: { content: m.text, meta: { from_id: m.from_id, from_summary: fromSummaries.get(m.from_id) ?? "", sent_at: m.sent_at, msg_uid: keyOf(m), attempt: m.attempt ?? 1 } } });
+        markShown([m]);
+        await ack([m]); // written to the transport: hand-over done
+        log(`Pushed ${keyOf(m)} from ${m.from_id}`);
+      } catch (e) {
+        release([m]); // not handed over: the lease expires and it comes back
+        log(`push failed for ${keyOf(m)}: ${String(e)}`);
+      }
     }
-    await ack(handedOver);
   } catch (e) {
     log(`Poll error: ${e instanceof Error ? e.message : String(e)}`);
   } finally { polling = false; }

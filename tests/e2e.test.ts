@@ -35,6 +35,12 @@ async function session(name: string | null, opts: { channel?: boolean; script?: 
 const call = async (s: Sess, name: string, args: any = {}) => String(((await s.c.callTool({ name, arguments: args })) as any).content[0].text);
 const uidOf = (txt: string) => /msg_uid (\S+?)[.\s)\]]/.exec(txt + " ")?.[1] ?? "";
 const status = async (s: Sess, uid: string) => (await call(s, "message_status", { msg_uids: [uid] })).split(": ")[1]?.split(/[ —(]/)[0];
+// ACK is sent just after the tool result is handed back (not before), so give it a moment.
+const statusSettled = async (s: Sess, uid: string, want: string) => {
+  let st = "";
+  for (let i = 0; i < 20; i++) { st = await status(s, uid); if (st === want) break; await Bun.sleep(100); }
+  return st;
+};
 
 beforeAll(async () => {
   broker = Bun.spawn([process.execPath, join(ROOT, "broker.ts")], { env, stdout: "ignore", stderr: "ignore" });
@@ -49,7 +55,7 @@ test("name-addressed mail: sent → acknowledged → completed, no duplicates", 
   expect(uid).toContain(":");
   expect(await status(alice, uid)).toBe("SENT");
   expect(await call(bob, "check_messages")).toContain("task-1");
-  expect(await status(alice, uid)).toBe("ACKNOWLEDGED");
+  expect(await statusSettled(alice, uid, "ACKNOWLEDGED")).toBe("ACKNOWLEDGED");
   expect(await call(bob, "check_messages")).toBe("No new messages.");
   expect(await call(bob, "complete_message", { msg_uid: uid, note: "done" })).toContain("COMPLETED");
   expect(await status(alice, uid)).toBe("COMPLETED");
@@ -112,13 +118,38 @@ test("protocol-1 (old) server.ts still works against this broker", async () => {
   await legacy.c.close(); await a.c.close();
 }, 20000);
 
-test("client without channel push: buffered mail is shown once and acked (no redelivery)", async () => {
+test("client without channel push: mail is claimed only by check_messages, shown once, then acked (no redelivery)", async () => {
   const a = await session("sender7"), r = await session("worker7");   // no channel capability
   const uid = uidOf(await call(a, "send_message", { to_id: "name:worker7", message: "buffered-once" }));
   await Bun.sleep(2200);                               // poll loop claims + buffers; lease (1.5 s) expires meanwhile
+  expect(await status(a, uid)).toBe("SENT");             // nothing claimed it in the background
   expect(await call(r, "check_messages")).toContain("buffered-once");
-  expect(await status(a, uid)).toBe("ACKNOWLEDGED");
+  expect(await statusSettled(a, uid, "ACKNOWLEDGED")).toBe("ACKNOWLEDGED");
   await Bun.sleep(2200);                               // past another lease: must not come back
   expect(await call(r, "check_messages")).toBe("No new messages.");
   await a.c.close(); await r.c.close();
+}, 20000);
+
+test("new server.ts against an OLD (v1) broker, no channel: every message in a burst reaches check_messages", async () => {
+  const port = PORT + 1;
+  const home = mkdtempSync(join(tmpdir(), "peers-e2e-v1-"));
+  const v1env = { ...env, HOME: home, CLAUDE_PEERS_PORT: String(port), CLAUDE_PEERS_DB: join(home, "v1.db") };
+  const old = Bun.spawn([process.execPath, join(ROOT, "broker.v1.legacy.ts")], { env: v1env, stdout: "ignore", stderr: "ignore" });
+  for (let i = 0; i < 50; i++) { try { if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) break; } catch { /* */ } await Bun.sleep(100); }
+  const t = new StdioClientTransport({ command: process.execPath, args: [join(ROOT, "server.ts")], env: v1env, stderr: "ignore" });
+  const c = new Client({ name: "e2e", version: "1" }, { capabilities: {} });
+  await c.connect(t);
+  const r: Sess = { c, t, pushes: [] };
+  let myId = "";
+  for (let i = 0; i < 50 && !myId; i++) {
+    const peers = (await (await fetch(`http://127.0.0.1:${port}/list-peers`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scope: "machine", cwd: "/", git_root: null }) })).json()) as any[];
+    myId = peers[0]?.id ?? ""; if (!myId) await Bun.sleep(100);
+  }
+  for (const m of ["one", "two", "three"]) await fetch(`http://127.0.0.1:${port}/send-message`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ from_id: "test", to_id: myId, text: m }) });
+  await Bun.sleep(1500);                                // a background poller would have drained these by now
+  const got = await call(r, "check_messages");
+  for (const m of ["one", "two", "three"]) expect(got).toContain(m);
+  await c.close(); old.kill();
 }, 20000);

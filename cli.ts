@@ -113,13 +113,21 @@ switch (cmd) {
       process.exit(1);
     }
     try {
-      const result = await brokerFetch<{ ok: boolean; error?: string }>("/send-message", {
-        from_id: "cli",
+      // Protocol 2 brokers only accept sends from a registered peer: register this CLI process for the
+      // duration of the send (no name, so it never takes over a role), then unregister.
+      const reg = await brokerFetch<{ id: string; token: string | null }>("/register", {
+        pid: process.pid, cwd: process.cwd(), git_root: null, tty: null, summary: "claude-peers cli", protocol: 2,
+      });
+      const result = await brokerFetch<{ ok: boolean; error?: string; msg_uid?: string }>("/send-message", {
+        from_id: reg.id,
+        token: reg.token ?? undefined,
         to_id: toId,
         text: msg,
+        client_msg_id: crypto.randomUUID(),
       });
+      await brokerFetch("/unregister", { id: reg.id, token: reg.token ?? undefined }).catch(() => {});
       if (result.ok) {
-        console.log(`Message sent to ${toId}`);
+        console.log(`Message sent to ${toId}${result.msg_uid ? ` (msg_uid ${result.msg_uid})` : ""}`);
       } else {
         console.error(`Failed: ${result.error}`);
       }

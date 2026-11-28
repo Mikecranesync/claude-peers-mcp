@@ -120,12 +120,12 @@ class Peer:
             self.raw[tok] = self.raw.get(tok, 0) + 1
             key = m.get("msg_uid") or m.get("id")
             if self.proto >= 2 and key in self.seen_ids:
-                ack.append(m["id"]); continue          # client-side dedupe
+                ack.append(m.get("msg_uid") or m["id"]); continue          # client-side dedupe
             self.seen_ids.add(key)
             self.seen[tok] = self.seen.get(tok, 0) + 1
             if received_at is not None and tok not in received_at:
                 received_at[tok] = time.time()
-            ack.append(m["id"])
+            ack.append(m.get("msg_uid") or m["id"])
         if self.proto >= 2 and ack:
             http(self.b.port, "/ack", {"id": self.id, "token": self.token, "msg_ids": ack}, token=self.token)
         return msgs
@@ -164,7 +164,7 @@ class Run:
             body.update({"token": frm.token, "client_msg_id": client_id or tok})
         t0 = time.time()
         s, r = http(broker.port, "/send-message", body, token=frm.token)
-        return {"tok": tok, "t0": t0, "http": s, "ok": bool(r.get("ok")), "error": r.get("error"),
+        return {"tok": tok, "t0": t0, "http": s, "ok": bool(r.get("ok")), "error": r.get("error"), "frm": frm,
                 "msg_id": r.get("msg_id"), "queued": r.get("queued", False)}
 
     def drain(self, peer, received_at, seconds, until=None):
@@ -210,8 +210,8 @@ class Run:
             lat = (received_at[tok] - s["t0"]) * 1000 if tok in received_at else None
             status = None
             if self.proto >= 2 and s.get("msg_id") is not None:
-                st, sr = http(self.n1.port if s.get("node", "n1") == "n1" else self.n2.port,
-                              "/message-status", {"msg_ids": [s["msg_id"]]})
+                f = s["frm"]
+                st, sr = http(f.b.port, "/message-status", {"id": f.id, "token": f.token, "msg_ids": [s["msg_id"]]}, token=f.token)
                 status = (sr.get("statuses") or [{}])[0].get("status") if st == 200 else None
             silent = s["ok"] and got == 0 and expect_delivery and status not in ("dead", "failed")
             rows.append({"scenario": scenario, "tok": tok, "sent": s["ok"], "explicit_error": s["error"],
@@ -371,13 +371,13 @@ def scenarios(R):
         _, pr = http(R.n1.port, "/poll-messages", {"id": B.id, "token": B.token}, token=B.token)
         mids = [m["id"] for m in pr.get("messages", []) if "HX-complete0001" in m["text"]]
         http(R.n1.port, "/ack", {"id": B.id, "token": B.token, "msg_ids": mids}, token=B.token)
-        st1 = http(R.n1.port, "/message-status", {"msg_ids": [r1["msg_id"]]})[1]["statuses"][0]["status"]
+        st1 = http(R.n1.port, "/message-status", {"id": A.id, "token": A.token, "msg_ids": [r1["msg_id"]]}, token=A.token)[1]["statuses"][0]["status"]
         http(R.n1.port, "/complete", {"id": B.id, "token": B.token, "msg_id": mids[0] if mids else -1, "note": "done"}, token=B.token)
-        st2 = http(R.n1.port, "/message-status", {"msg_ids": [r1["msg_id"]]})[1]["statuses"][0]["status"]
+        st2 = http(R.n1.port, "/message-status", {"id": A.id, "token": A.token, "msg_ids": [r1["msg_id"]]}, token=A.token)[1]["statuses"][0]["status"]
         R.checks.append({"check": "states_ack_then_complete", "pass": (st1, st2) == ("acknowledged", "completed"), "detail": [st1, st2]})
         # cross-node status
         r2 = R.send(R.n1, A, f"{C.id}@n2", "HX-xstatus00001")
-        st3 = http(R.n1.port, "/message-status", {"msg_ids": [r2["msg_id"]]})[1]["statuses"][0]["status"]
+        st3 = http(R.n1.port, "/message-status", {"id": A.id, "token": A.token, "msg_ids": [r2["msg_id"]]}, token=A.token)[1]["statuses"][0]["status"]
         R.checks.append({"check": "cross_node_status_visible", "pass": st3 in ("sent", "delivered", "acknowledged"), "detail": st3})
         # dead-letter is explicit: unknown remote recipient
         r3 = R.send(R.n1, A, "nosuchid@n2", "HX-deadletter01")
@@ -401,6 +401,13 @@ def scenarios(R):
         tok = "HX-afterspoof01"; R.send(R.n1, A, "name:worker-b", tok)
         got = any(tok in m.get("text", "") for m in B.poll())
         R.checks.append({"check": "evict_by_pid_spoof_refused", "pass": s == 409 and got, "http": s})
+
+    if R.proto >= 2:
+        rr = R.send(R.n1, A, B.id, "HX-private00001")
+        s_, sr = http(R.n1.port, "/message-status", {"id": E.id, "token": E.token, "msg_ids": [rr["msg_id"]]}, token=E.token)
+        R.checks.append({"check": "status_hidden_from_third_party", "pass": (sr.get("statuses") or [{}])[0].get("status") == "unknown"})
+        s_, sr = http(R.n1.port, "/message-status", {"msg_ids": [rr["msg_id"]]})
+        R.checks.append({"check": "status_requires_auth", "pass": s_ in (403, 404), "http": s_})
 
     # Stale peer detection
     D.die(); time.sleep(3.5)

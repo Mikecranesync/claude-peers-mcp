@@ -36,7 +36,7 @@ import { hostname } from "node:os";
 import { timingSafeEqual, randomBytes, createHash, randomUUID } from "node:crypto";
 
 const PROTOCOL = 2;
-const VERSION = "2.0.0-rc1";
+const VERSION = "2.0.0-rc2";
 const num = (k: string, d: number) => {
   const v = parseInt(process.env[k] ?? "", 10);
   return Number.isFinite(v) && v >= 0 ? v : d;
@@ -55,6 +55,9 @@ const WAKE_ENABLED = process.env.CLAUDE_PEERS_WAKE !== "0";
 const WAKE_CONFIG = process.env.CLAUDE_PEERS_WAKE_CONFIG ?? `${process.env.HOME}/.claude-peers-wake.json`;
 const WAKE_THROTTLE_MS = num("CLAUDE_PEERS_WAKE_THROTTLE_MS", 60_000);
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+// A protocol-2 server heartbeats every 15 s; a registration silent this long is treated as gone even if
+// its pid number is alive again (pid recycling).
+const HEARTBEAT_STALE_MS = num("CLAUDE_PEERS_HEARTBEAT_STALE_MS", 5 * 60_000);
 
 class HttpError extends Error {
   constructor(public status: number, msg: string) { super(msg); }
@@ -112,6 +115,7 @@ function addColumn(table: string, col: string, decl: string) {
 addColumn("peers", "name", "TEXT");
 addColumn("peers", "token_hash", "TEXT");
 addColumn("peers", "protocol", "INTEGER NOT NULL DEFAULT 1");
+addColumn("peers", "instance_hash", "TEXT");
 addColumn("messages", "msg_uid", "TEXT");
 addColumn("messages", "to_name", "TEXT");
 addColumn("messages", "sender_key", "TEXT");
@@ -136,6 +140,7 @@ db.run(`CREATE UNIQUE INDEX IF NOT EXISTS messages_origin ON messages(origin) WH
 db.run(`CREATE INDEX IF NOT EXISTS messages_inbox ON messages(to_id, status)`);
 db.run(`CREATE TABLE IF NOT EXISTS forwarded (
   msg_uid TEXT PRIMARY KEY, to_node TEXT NOT NULL, remote_uid TEXT, forwarded_at TEXT NOT NULL)`);
+addColumn("forwarded", "from_id", "TEXT");
 db.run(`CREATE TABLE IF NOT EXISTS dead_letters (
   msg_uid TEXT PRIMARY KEY, from_id TEXT, to_id TEXT, to_node TEXT, text TEXT, reason TEXT NOT NULL, dead_at TEXT NOT NULL)`);
 db.run(`CREATE TABLE IF NOT EXISTS sender_dedupe (
@@ -143,7 +148,8 @@ db.run(`CREATE TABLE IF NOT EXISTS sender_dedupe (
   PRIMARY KEY (sender_key, client_msg_id))`);
 
 type PeerRow = { id: string; pid: number; cwd: string; git_root: string | null; tty: string | null; summary: string;
-  registered_at: string; last_seen: string; name: string | null; token_hash: string | null; protocol: number };
+  registered_at: string; last_seen: string; name: string | null; token_hash: string | null; protocol: number;
+  instance_hash: string | null };
 type MsgRow = { id: number; from_id: string; to_id: string; text: string; sent_at: string; delivered: number;
   msg_uid: string; to_name: string | null; status: string; attempts: number; claim_until: number | null };
 
@@ -152,8 +158,8 @@ const q = {
   peerByName: db.prepare(`SELECT * FROM peers WHERE name = ?`),
   peerByPid: db.prepare(`SELECT * FROM peers WHERE pid = ?`),
   allPeers: db.prepare(`SELECT * FROM peers`),
-  insertPeer: db.prepare(`INSERT INTO peers (id, pid, cwd, git_root, tty, summary, registered_at, last_seen, name, token_hash, protocol)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+  insertPeer: db.prepare(`INSERT INTO peers (id, pid, cwd, git_root, tty, summary, registered_at, last_seen, name, token_hash, protocol, instance_hash)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
   deletePeer: db.prepare(`DELETE FROM peers WHERE id = ?`),
   setName: db.prepare(`UPDATE peers SET name = ? WHERE id = ?`),
   touch: db.prepare(`UPDATE peers SET last_seen = ? WHERE id = ?`),
@@ -163,12 +169,12 @@ const q = {
   msgById: db.prepare(`SELECT * FROM messages WHERE id = ?`),
   msgByUid: db.prepare(`SELECT * FROM messages WHERE msg_uid = ?`),
   msgByOrigin: db.prepare(`SELECT * FROM messages WHERE origin = ?`),
-  inbox: db.prepare(`SELECT * FROM messages WHERE to_id = ? AND (status = 'queued' OR (status = 'claimed' AND claim_until < ?))
+  inbox: db.prepare(`SELECT * FROM messages WHERE to_id = ? AND attempts < ? AND (status = 'queued' OR (status = 'claimed' AND claim_until < ?))
     ORDER BY id ASC LIMIT 200`),
   claim: db.prepare(`UPDATE messages SET status = 'claimed', claim_until = ?, attempts = attempts + 1 WHERE id = ?`),
   ackLegacy: db.prepare(`UPDATE messages SET status = 'acked', delivered = 1, acked_at = ?, attempts = attempts + 1 WHERE id = ?`),
   ack: db.prepare(`UPDATE messages SET status = 'acked', delivered = 1, acked_at = ?, claim_until = NULL
-    WHERE id = ? AND to_id = ? AND status IN ('claimed', 'queued')`),
+    WHERE id = ? AND to_id = ? AND status = 'claimed'`),
   complete: db.prepare(`UPDATE messages SET status = 'completed', delivered = 1, completed_at = ?, completion_note = ?,
     acked_at = COALESCE(acked_at, ?) WHERE id = ? AND to_id = ? AND status IN ('claimed', 'queued', 'acked')`),
   readdressToName: db.prepare(`UPDATE messages SET to_id = '', claim_until = NULL,
@@ -184,7 +190,7 @@ const q = {
   deleteOutbox: db.prepare(`DELETE FROM outbox WHERE id = ?`),
   bumpOutbox: db.prepare(`UPDATE outbox SET attempts = attempts + 1, last_error = ?, next_attempt_at = ? WHERE id = ?`),
   outboxByUid: db.prepare(`SELECT * FROM outbox WHERE msg_uid = ?`),
-  forward: db.prepare(`INSERT OR REPLACE INTO forwarded (msg_uid, to_node, remote_uid, forwarded_at) VALUES (?, ?, ?, ?)`),
+  forward: db.prepare(`INSERT OR REPLACE INTO forwarded (msg_uid, to_node, remote_uid, forwarded_at, from_id) VALUES (?, ?, ?, ?, ?)`),
   forwardedByUid: db.prepare(`SELECT * FROM forwarded WHERE msg_uid = ?`),
   dead: db.prepare(`INSERT OR REPLACE INTO dead_letters (msg_uid, from_id, to_id, to_node, text, reason, dead_at) VALUES (?, ?, ?, ?, ?, ?, ?)`),
   deadByUid: db.prepare(`SELECT * FROM dead_letters WHERE msg_uid = ?`),
@@ -198,23 +204,55 @@ const q = {
 function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (e: any) { return e?.code === "EPERM"; }
 }
+/** Alive = the pid exists AND (legacy peer, or a protocol-2 peer that heartbeated recently). */
+function peerAlive(p: PeerRow): boolean {
+  if (!pidAlive(p.pid)) return false;
+  if (p.protocol >= 2 && Date.now() - Date.parse(p.last_seen) > HEARTBEAT_STALE_MS) return false;
+  return true;
+}
 
 /** A dead or departed peer: its row goes, its mail never does. */
+/** A dead or departed peer: its row goes, its mail never does. Deletion and re-addressing commit together. */
 function retirePeer(p: PeerRow, why: string) {
-  q.deletePeer.run(p.id);
-  if (p.name) {
-    q.nameAll.run(p.name, p.id);
-    q.readdressToName.run(p.id);
-    const successor = q.peerByName.get(p.name) as PeerRow | null; // fast restart: successor already holds it
-    if (successor) { q.adoptName.run(successor.id, p.name); wakeName(p.name); }
-  } else {
-    q.orphanUnnamed.run(p.id);
-  }
+  let wake: string | null = null;
+  db.transaction(() => {
+    q.deletePeer.run(p.id);
+    if (p.name) {
+      q.nameAll.run(p.name, p.id);
+      q.readdressToName.run(p.id);
+      const successor = q.peerByName.get(p.name) as PeerRow | null; // fast restart: successor already holds it
+      if (successor) { q.adoptName.run(successor.id, p.name); wake = p.name; }
+    } else {
+      q.orphanUnnamed.run(p.id);
+    }
+  })();
+  if (wake) wakeName(wake);
   log(`retired peer ${p.id}${p.name ? ` (${p.name})` : ""}: ${why}`);
 }
 
+/** Repair mail stranded on a peer id that no longer exists (e.g. a crash mid-retirement on an older build). */
+function reconcileOrphans() {
+  db.transaction(() => {
+    db.run(`UPDATE messages SET to_id = '', claim_until = NULL, status = CASE WHEN status = 'claimed' THEN 'queued' ELSE status END
+      WHERE status IN ('queued','claimed') AND to_id != '' AND to_name IS NOT NULL AND to_id NOT IN (SELECT id FROM peers)`);
+    for (const p of q.allPeers.all() as PeerRow[]) if (p.name) q.adoptName.run(p.id, p.name);
+  })();
+}
+
+/** One-time: bind names already announced in role cards (ROLE-CARD v1 | name=<slug>) by sessions from before the upgrade. */
+function backfillCardNames() {
+  const live = (q.allPeers.all() as PeerRow[]).filter((p) => peerAlive(p) && !p.name);
+  const want = new Map<string, PeerRow[]>();
+  for (const p of live) { const n = parseCardName(p.summary); if (n) want.set(n, [...(want.get(n) ?? []), p]); }
+  for (const [name, holders] of want) {
+    if (holders.length !== 1) { log(`name backfill: ${name} claimed by ${holders.length} live sessions; left unbound`); continue; }
+    try { bindName(holders[0], name); log(`name backfill: ${holders[0].id} → ${name}`); }
+    catch (e: any) { log(`name backfill: ${name}: ${e.message}`); }
+  }
+}
+
 function cleanStalePeers() {
-  for (const p of q.allPeers.all() as PeerRow[]) if (!pidAlive(p.pid)) retirePeer(p, "process gone");
+  for (const p of q.allPeers.all() as PeerRow[]) if (!peerAlive(p)) retirePeer(p, "process gone or heartbeat stale");
   reapExpired();
 }
 
@@ -227,9 +265,9 @@ function reapExpired() {
     deadLetter(m.msg_uid, m.from_id, m.to_id || `name:${m.to_name}`, NODE, m.text, reason);
     q.markDead.run(reason, m.id);
   }
-  const stuck = db.query(`SELECT * FROM messages WHERE status = 'claimed' AND attempts >= ?`).all(MAX_ATTEMPTS) as MsgRow[];
+  const stuck = db.query(`SELECT * FROM messages WHERE status IN ('queued','claimed') AND attempts >= ?`).all(MAX_ATTEMPTS) as MsgRow[];
   for (const m of stuck) {
-    if ((m.claim_until ?? 0) > Date.now()) continue;
+    if (m.status === "claimed" && (m.claim_until ?? 0) > Date.now()) continue; // let the final lease run out
     const reason = `delivered ${m.attempts} times without acknowledgement`;
     deadLetter(m.msg_uid, m.from_id, m.to_id, NODE, m.text, reason);
     q.markDead.run(reason, m.id);
@@ -258,11 +296,20 @@ function bindName(peer: PeerRow, name: string) {
   if (!NAME_RE.test(name)) throw new HttpError(400, `invalid name ${name}`);
   const holder = q.peerByName.get(name) as PeerRow | null;
   if (holder && holder.id !== peer.id) {
-    if (pidAlive(holder.pid)) throw new HttpError(409, `name ${name} is held by live peer ${holder.id}`);
+    if (peerAlive(holder)) throw new HttpError(409, `name ${name} is held by live peer ${holder.id}`);
     retirePeer(holder, `name ${name} reclaimed by ${peer.id}`);
   }
-  q.setName.run(name, peer.id);
-  q.adoptName.run(peer.id, name);
+  const current = (q.peer.get(peer.id) as PeerRow | null)?.name ?? null;
+  db.transaction(() => {
+    if (current && current !== name) {
+      // Changing role: mail addressed to the old role goes back to that role, not with this session.
+      db.run(`UPDATE messages SET to_id = '', claim_until = NULL, status = CASE WHEN status = 'claimed' THEN 'queued' ELSE status END
+        WHERE to_id = ? AND to_name = ? AND status IN ('queued','claimed')`, [peer.id, current]);
+    }
+    q.setName.run(name, peer.id);
+    q.adoptName.run(peer.id, name);
+  })();
+  wakeName(name);
 }
 
 function bearer(req?: Request): string | undefined {
@@ -287,6 +334,12 @@ function log(s: string) { console.error(`[claude-peers broker] ${s}`); }
 // --- Wake hook (Codex has no channel push; Claude sessions use the channel / native messaging) ---
 
 const lastWake = new Map<string, number>();
+const wakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+function pendingFor(name: string): number {
+  const holder = q.peerByName.get(name) as PeerRow | null;
+  return (db.query(`SELECT COUNT(*) AS n FROM messages WHERE status IN ('queued','claimed') AND (to_name = ? OR to_id = ?)`)
+    .get(name, holder?.id ?? "\u0000") as { n: number }).n;
+}
 function wakeTargets(): Record<string, { kind: string; thread?: string; resume?: boolean; remote?: string }> {
   try { return JSON.parse(readFileSync(WAKE_CONFIG, "utf8")); } catch { return {}; }
 }
@@ -294,7 +347,15 @@ function wakeName(name: string | null) {
   if (!WAKE_ENABLED || !name) return;
   const t = wakeTargets()[name];
   if (!t || t.kind !== "codex" || !t.thread) return;
-  if (Date.now() - (lastWake.get(name) ?? 0) < WAKE_THROTTLE_MS) return;
+  const since = Date.now() - (lastWake.get(name) ?? 0);
+  if (since < WAKE_THROTTLE_MS) {
+    // Coalesce: one follow-up at the end of the window, only if mail is still waiting then.
+    if (!wakeTimers.has(name)) wakeTimers.set(name, setTimeout(() => {
+      wakeTimers.delete(name);
+      if (pendingFor(name) > 0) wakeName(name);
+    }, WAKE_THROTTLE_MS - since + 50));
+    return;
+  }
   lastWake.set(name, Date.now());
   const msg = "[claude-peers] You have new peer message(s). Call the claude-peers check_messages tool now, handle them, and reply with send_message.";
   const args = [process.env.CLAUDE_PEERS_CODEX_BIN ?? "codex", "queue", "--thread", t.thread, "--message", msg];
@@ -304,6 +365,7 @@ function wakeName(name: string | null) {
     const p = Bun.spawn(args, { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
     p.exited.then(async (code) => {
       const err = code === 0 ? "" : (await new Response(p.stderr).text()).trim().split("\n").slice(-2).join(" | ").slice(0, 300);
+      if (code !== 0) lastWake.delete(name); // a failed wake must not block the next one
       log(`wake ${name} via codex queue → exit ${code}${err ? `: ${err}` : ""}`);
     });
   } catch (e) { log(`wake ${name} failed: ${String(e)}`); }
@@ -313,7 +375,11 @@ function wakeName(name: string | null) {
 
 type Sibling = { node: string; addr: string; lastSeen: string; peers: number };
 const siblings = new Map<string, Sibling>();
+// Only explicitly configured siblings ever receive the mesh bearer. Tailscale discovery is report-only:
+// a discovered address is listed in /health so an operator can enroll it, but is never sent credentials.
 const knownAddrs = new Set<string>(mesh?.siblings ?? []);
+const discoveredUnenrolled = new Set<string>();
+const siblingHealthy = new Map<string, boolean>();
 
 function meshUrl(addr: string, path: string): string {
   const withPort = addr.includes(":") ? addr : `${addr}:${mesh?.port ?? PORT}`;
@@ -332,9 +398,11 @@ async function meshFetch<T>(addr: string, path: string, body?: unknown, timeoutM
   });
   if (!res.ok) {
     let detail = "";
-    try { const j = (await res.json()) as { error?: string }; detail = j?.error ? `: ${j.error}` : ""; } catch { /* */ }
-    const err = new Error(`${path} → HTTP ${res.status}${detail}`) as Error & { status?: number };
+    let code: string | undefined;
+    try { const j = (await res.json()) as { error?: string; code?: string }; detail = j?.error ? `: ${j.error}` : ""; code = j?.code; } catch { /* */ }
+    const err = new Error(`${path} → HTTP ${res.status}${detail}`) as Error & { status?: number; code?: string };
     err.status = res.status;
+    err.code = code;
     throw err;
   }
   return (await res.json()) as T;
@@ -352,7 +420,7 @@ async function discoverTailnetAddrs(): Promise<string[]> {
 
 async function refreshSiblings(): Promise<void> {
   if (!mesh) return;
-  for (const a of await discoverTailnetAddrs()) knownAddrs.add(a);
+  for (const a of await discoverTailnetAddrs()) if (![...knownAddrs].some((k) => k === a || k.startsWith(`${a}:`))) discoveredUnenrolled.add(a);
   const seen = new Set<string>();
   await Promise.all([...knownAddrs].map(async (addr) => {
     try {
@@ -362,7 +430,11 @@ async function refreshSiblings(): Promise<void> {
       siblings.set(hello.node, { node: hello.node, addr, lastSeen: nowIso(), peers: hello.peers });
     } catch { /* keep previous record */ }
   }));
-  for (const node of seen) db.run(`UPDATE outbox SET next_attempt_at = 0 WHERE to_node = ? AND attempts > 0 AND last_error LIKE '%not currently reachable%'`, [node]);
+  for (const node of seen) {
+    if (siblingHealthy.get(node) !== true) db.run(`UPDATE outbox SET next_attempt_at = 0 WHERE to_node = ?`, [node]); // recovered: retry now
+    siblingHealthy.set(node, true);
+  }
+  for (const node of siblings.keys()) if (!seen.has(node)) siblingHealthy.set(node, false);
   const cutoff = Date.now() - 10 * 60_000;
   for (const [node, s] of siblings) if (!seen.has(node) && Date.parse(s.lastSeen) < cutoff) siblings.delete(node);
 }
@@ -398,32 +470,60 @@ async function deliverRemote(node: string, payload: Record<string, unknown>): Pr
   return res;
 }
 
+/** True only when the far broker says the recipient does not exist (not for an endpoint-level 404). */
+function recipientMissing(e: any): boolean {
+  if (e?.code === "recipient_not_found") return true;
+  return e?.status === 404 && /\bPeer \S+ not found\b/.test(String(e?.message ?? "")); // v1 sibling wording
+}
+
+/** Deliver one outbox row. Returns the resulting status; never throws. */
+async function deliverOutboxRow(row: any): Promise<{ status: string; error?: string }> {
+  const target = row.to_name ? `name:${row.to_name}` : row.to_id;
+  if (Date.now() - Date.parse(row.sent_at) > TTL_MS) {
+    deadLetter(row.msg_uid, row.from_id, target, row.to_node, row.text, `node ${row.to_node} unreachable for TTL`);
+    q.deleteOutbox.run(row.id);
+    return { status: "dead", error: "unreachable for TTL" };
+  }
+  if (row.to_node === NODE) {
+    // Persisted own-node rows (the pre-upgrade BRAVO bug): deliver locally.
+    try {
+      const to: Address = row.to_name ? { kind: "name", value: row.to_name, node: null } : { kind: "id", value: row.to_id, node: null };
+      const r = db.transaction(() => storeLocal({ from_id: row.from_id, to, text: row.text, sender_key: `outbox:${row.from_id}`, client_msg_id: null, origin: row.msg_uid }))();
+      q.deleteOutbox.run(row.id);
+      wakeName(r.to_name);
+      return { status: r.waiting_for_name ? "waiting_for_name" : "queued" };
+    } catch (e: any) {
+      deadLetter(row.msg_uid, row.from_id, target, NODE, row.text, `local recipient not found: ${e.message}`);
+      q.deleteOutbox.run(row.id);
+      return { status: "dead", error: e.message };
+    }
+  }
+  const payload = { from_id: row.from_id, to_id: row.to_id, to_name: row.to_name, text: row.text, origin: row.msg_uid, sent_at: row.sent_at };
+  try {
+    if (!siblings.has(row.to_node)) await refreshSiblings();
+    const r = await deliverRemote(row.to_node, payload);
+    q.forward.run(row.msg_uid, row.to_node, r.msg_uid ?? null, nowIso(), row.from_id);
+    q.deleteOutbox.run(row.id);
+    return { status: "forwarded" };
+  } catch (e: any) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (recipientMissing(e) || e?.status === 400) {
+      deadLetter(row.msg_uid, row.from_id, target, row.to_node, row.text, `rejected by ${row.to_node}: ${msg}`);
+      q.deleteOutbox.run(row.id);
+      return { status: "dead", error: msg };
+    }
+    const delay = Math.min(OUTBOX_MAX_MS, OUTBOX_MIN_MS * 2 ** Math.min(row.attempts, 16));
+    q.bumpOutbox.run(msg.slice(0, 200), Date.now() + delay, row.id);
+    return { status: "queued_remote", error: msg };
+  }
+}
+
 let flushing = false;
 async function flushOutbox(): Promise<void> {
   if (!mesh || flushing) return;
   flushing = true;
   try {
-    for (const row of q.dueOutbox.all(Date.now()) as any[]) {
-      const payload = { from_id: row.from_id, to_id: row.to_id, to_name: row.to_name, text: row.text, origin: row.msg_uid, sent_at: row.sent_at };
-      try {
-        if (!siblings.has(row.to_node)) await refreshSiblings();
-        const r = await deliverRemote(row.to_node, payload);
-        q.forward.run(row.msg_uid, row.to_node, r.msg_uid ?? null, nowIso());
-        q.deleteOutbox.run(row.id);
-      } catch (e: any) {
-        const msg = e instanceof Error ? e.message : String(e);
-        const terminal = e?.status === 404 || e?.status === 400;
-        const tooOld = Date.now() - Date.parse(row.sent_at) > TTL_MS;
-        if (terminal || tooOld) {
-          deadLetter(row.msg_uid, row.from_id, row.to_name ? `name:${row.to_name}` : row.to_id, row.to_node, row.text,
-            terminal ? `recipient not found on ${row.to_node}: ${msg}` : `node ${row.to_node} unreachable for TTL`);
-          q.deleteOutbox.run(row.id);
-        } else {
-          const delay = Math.min(OUTBOX_MAX_MS, OUTBOX_MIN_MS * 2 ** Math.min(row.attempts, 16));
-          q.bumpOutbox.run(msg.slice(0, 200), Date.now() + delay, row.id);
-        }
-      }
-    }
+    for (const row of q.dueOutbox.all(Date.now()) as any[]) await deliverOutboxRow(row);
   } finally { flushing = false; }
 }
 
@@ -432,7 +532,7 @@ async function flushOutbox(): Promise<void> {
 function storeLocal(a: { from_id: string; to: Address; text: string; sender_key: string; client_msg_id: string | null; origin: string | null }) {
   if (a.origin) {
     const ex = q.msgByOrigin.get(a.origin) as MsgRow | null;
-    if (ex) return { msg_uid: ex.msg_uid, duplicate: true, to_id: ex.to_id, waiting_for_name: ex.to_id === "" };
+    if (ex) return { msg_uid: ex.msg_uid, duplicate: true, to_id: ex.to_id, to_name: ex.to_name, waiting_for_name: ex.to_id === "" };
   }
   let toId = "";
   let toName: string | null = null;
@@ -444,12 +544,11 @@ function storeLocal(a: { from_id: string; to: Address; text: string; sender_key:
     if (!NAME_RE.test(a.to.value)) throw new HttpError(400, `invalid name ${a.to.value}`);
     const p = q.peerByName.get(a.to.value) as PeerRow | null;
     toName = a.to.value;
-    toId = p && pidAlive(p.pid) ? p.id : "";
+    toId = p && peerAlive(p) ? p.id : "";
   }
   const uid = `${NODE}:${randomUUID()}`;
   q.insertMsg.run(a.from_id, toId, a.text, nowIso(), uid, toName, a.sender_key, a.client_msg_id, a.origin);
-  wakeName(toName);
-  return { msg_uid: uid, duplicate: false, to_id: toId, waiting_for_name: toId === "" };
+  return { msg_uid: uid, duplicate: false, to_id: toId, to_name: toName, waiting_for_name: toId === "" };
 }
 
 // --- Request handlers (local API) ---
@@ -458,13 +557,17 @@ function handleRegister(body: any) {
   const now = nowIso();
   const proto = Number(body.protocol) >= 2 ? 2 : 1;
   if (REQUIRE_TOKEN && proto < 2) throw new HttpError(426, "protocol 2 client required (upgrade server.ts)");
+  const instanceHash = body.instance_id ? sha256(String(body.instance_id)) : null;
   const existing = q.peerByPid.get(body.pid) as PeerRow | null;
   if (existing) {
-    // The pid is only a number in the request body. A live protocol-2 registration may be replaced only by
-    // someone holding its token — otherwise any local process could evict a session and then claim its name.
-    if (existing.protocol >= 2 && pidAlive(existing.pid)) {
+    // The pid is only a number in the request body. A live protocol-2 registration may be replaced only by the same
+    // process instance (instance_id — makes a retried /register after a lost response idempotent) or by someone
+    // holding its token; otherwise any local process could evict a session and then claim its name.
+    if (existing.protocol >= 2 && peerAlive(existing)) {
       const t = body.token ? String(body.token) : "";
-      if (!t || !existing.token_hash || !safeEq(sha256(t), existing.token_hash))
+      const sameInstance = !!instanceHash && !!existing.instance_hash && safeEq(instanceHash, existing.instance_hash);
+      const hasToken = !!t && !!existing.token_hash && safeEq(sha256(t), existing.token_hash);
+      if (!sameInstance && !hasToken)
         throw new HttpError(409, `pid ${body.pid} is already registered as ${existing.id}; re-registering it requires that session's token`);
     }
     retirePeer(existing, "same process re-registered");
@@ -472,7 +575,7 @@ function handleRegister(body: any) {
   const id = generateId();
   const token = proto >= 2 ? randomBytes(24).toString("hex") : null;
   q.insertPeer.run(id, body.pid, body.cwd ?? "", body.git_root ?? null, body.tty ?? null, body.summary ?? "", now, now,
-    null, token ? sha256(token) : null, proto);
+    null, token ? sha256(token) : null, proto, instanceHash);
   const peer = q.peer.get(id) as PeerRow;
   let name: string | null = null;
   let name_error: string | undefined;
@@ -493,7 +596,7 @@ function handleSetSummary(body: any, req: Request) {
 }
 
 function publicPeer(p: PeerRow) {
-  const { token_hash, ...rest } = p;
+  const { token_hash, instance_hash, ...rest } = p;
   return { ...rest, node: NODE, legacy: p.protocol < 2 };
 }
 
@@ -504,7 +607,7 @@ async function handleListPeers(body: any) {
   if (body.exclude_id) peers = peers.filter((p) => p.id !== body.exclude_id);
   const live: any[] = [];
   for (const p of peers) {
-    if (!pidAlive(p.pid)) { retirePeer(p, "process gone (list)"); continue; }
+    if (!peerAlive(p)) { retirePeer(p, "process gone or heartbeat stale (list)"); continue; }
     live.push(publicPeer(p));
   }
   if ((body.scope ?? "machine") === "machine" && mesh) return live.concat(await remotePeers());
@@ -524,23 +627,26 @@ async function handleSendMessage(body: any, req: Request) {
   if (to.node) {
     if (!mesh) return { ok: false, error: `Peer ${body.to_id} is on another node and this broker is not meshed` };
     const uid = `${NODE}:${randomUUID()}`;
-    const payload = { from_id: sender.name ? `name:${sender.name}@${NODE}` : `${sender.id}@${NODE}`,
-      to_id: to.kind === "id" ? to.value : "", to_name: to.kind === "name" ? to.value : null,
-      text: body.text, origin: uid, sent_at: nowIso() };
-    try {
-      const r = await deliverRemote(to.node, payload);
-      q.forward.run(uid, to.node, r.msg_uid ?? null, nowIso());
+    const fromQ = sender.name ? `name:${sender.name}@${NODE}` : `${sender.id}@${NODE}`;
+    // Reserve the client id and persist the outbox row in one transaction, synchronously, before any network
+    // I/O: a concurrent retry sees the reservation; a crash after the remote insert is retried with the SAME
+    // origin, which the far broker de-duplicates (a v1 sibling ignores origin: at-least-once there).
+    db.transaction(() => {
+      q.insertOutbox.run(to.node, to.kind === "id" ? to.value : "", fromQ, body.text, nowIso(), uid, to.kind === "name" ? to.value : null);
       if (cmid) q.dedupePut.run(senderKey, cmid, uid, nowIso());
-      return { ok: true, msg_uid: uid, msg_id: uid, status: "forwarded" };
-    } catch (e: any) {
-      if (e?.status === 404 || e?.status === 400) return { ok: false, error: `Peer ${body.to_id} not found on node ${to.node}` };
-      q.insertOutbox.run(to.node, payload.to_id, payload.from_id, body.text, payload.sent_at, uid, payload.to_name);
-      if (cmid) q.dedupePut.run(senderKey, cmid, uid, nowIso());
-      return { ok: true, queued: true, msg_uid: uid, msg_id: uid, status: "queued_remote", detail: e?.message };
-    }
+    })();
+    const row = q.outboxByUid.get(uid) as any;
+    const r = await deliverOutboxRow(row);
+    if (r.status === "dead") return { ok: false, msg_uid: uid, error: `Peer ${body.to_id} not found on node ${to.node}: ${r.error}` };
+    if (r.status === "forwarded") return { ok: true, msg_uid: uid, msg_id: uid, status: "forwarded" };
+    return { ok: true, queued: true, msg_uid: uid, msg_id: uid, status: "queued_remote", detail: r.error };
   }
-  const r = storeLocal({ from_id: sender.id, to, text: body.text, sender_key: senderKey, client_msg_id: cmid, origin: null });
-  if (cmid) q.dedupePut.run(senderKey, cmid, r.msg_uid, nowIso());
+  const r = db.transaction(() => {
+    const out = storeLocal({ from_id: sender.id, to, text: body.text, sender_key: senderKey, client_msg_id: cmid, origin: null });
+    if (cmid) q.dedupePut.run(senderKey, cmid, out.msg_uid, nowIso());
+    return out;
+  })();
+  wakeName(r.to_name);
   return { ok: true, msg_uid: r.msg_uid, msg_id: r.msg_uid, status: r.waiting_for_name ? "waiting_for_name" : "queued" };
 }
 
@@ -548,7 +654,7 @@ function handlePoll(body: any, req: Request) {
   const p = authPeer(body.id, body.token, req);
   q.touch.run(nowIso(), p.id);
   if (p.name) q.adoptName.run(p.id, p.name);
-  const rows = q.inbox.all(p.id, Date.now()) as MsgRow[];
+  const rows = q.inbox.all(p.id, MAX_ATTEMPTS, Date.now()) as MsgRow[];
   const leaseUntil = Date.now() + LEASE_MS;
   for (const m of rows) {
     if (p.protocol >= 2) q.claim.run(leaseUntil, m.id);
@@ -599,9 +705,19 @@ function statusOf(uid: string): Record<string, unknown> & { status: string; node
   return { msg_uid: uid, status: "unknown" };
 }
 
-async function handleStatus(body: any) {
+function mayView(caller: PeerRow, uid: string): boolean {
+  const mine = new Set([caller.id, `${caller.id}@${NODE}`, ...(caller.name ? [`name:${caller.name}`, `name:${caller.name}@${NODE}`] : [])]);
+  const m = q.msgByUid.get(uid) as any;
+  if (m) return mine.has(m.from_id) || mine.has(m.sender_key) || m.to_id === caller.id || (!!caller.name && m.to_name === caller.name);
+  const rows = [q.outboxByUid.get(uid), q.forwardedByUid.get(uid), q.deadByUid.get(uid)] as any[];
+  return rows.some((r) => r && (mine.has(r.from_id) || r.to_id === caller.id));
+}
+
+async function handleStatus(body: any, req: Request) {
+  const caller = authPeer(body.id, body.token, req);
   const out = [];
   for (const uid of ((body.msg_ids ?? []) as string[]).slice(0, 200)) {
+    if (!mayView(caller, String(uid))) { out.push({ msg_uid: String(uid), status: "unknown" }); continue; }
     let s = statusOf(String(uid));
     if (s.status === "forwarded" && s.node && mesh) {
       const sib = siblings.get(s.node);
@@ -628,7 +744,7 @@ function handleUnregister(body: any, req: Request) {
 async function handleMesh(req: Request, path: string): Promise<Response> {
   if (!mesh) return Response.json({ error: "mesh disabled" }, { status: 404 });
   if (!meshAuthorized(req)) return Response.json({ error: "unauthorized" }, { status: 401 });
-  const live = () => (q.allPeers.all() as PeerRow[]).filter((p) => pidAlive(p.pid));
+  const live = () => (q.allPeers.all() as PeerRow[]).filter(peerAlive);
   switch (path) {
     case "/mesh/hello":
       return Response.json({ node: mesh.node, protocol: PROTOCOL, peers: live().length });
@@ -639,10 +755,12 @@ async function handleMesh(req: Request, path: string): Promise<Response> {
       if (!b?.from_id || (!b?.to_id && !b?.to_name) || typeof b.text !== "string") return Response.json({ ok: false, error: "bad request" }, { status: 400 });
       const to: Address = b.to_name ? { kind: "name", value: String(b.to_name), node: null } : { kind: "id", value: String(b.to_id), node: null };
       try {
-        const r = storeLocal({ from_id: String(b.from_id), to, text: b.text, sender_key: `mesh:${b.from_id}`, client_msg_id: null, origin: b.origin ?? null });
+        const r = db.transaction(() => storeLocal({ from_id: String(b.from_id), to, text: b.text, sender_key: `mesh:${b.from_id}`, client_msg_id: null, origin: b.origin ?? null }))();
+        if (!r.duplicate) wakeName(r.to_name);
         return Response.json({ ok: true, msg_uid: r.msg_uid, duplicate: r.duplicate });
       } catch (e: any) {
-        return Response.json({ ok: false, error: e.message }, { status: e instanceof HttpError ? e.status : 500 });
+        const status = e instanceof HttpError ? e.status : 500;
+        return Response.json({ ok: false, error: e.message, code: status === 404 ? "recipient_not_found" : undefined }, { status });
       }
     }
     case "/mesh/status": {
@@ -672,7 +790,8 @@ function health(): Response {
       outbox: c("SELECT COUNT(*) AS n FROM outbox"),
     },
     ...(mesh ? { mesh: { node: mesh.node, bind: `${mesh.bind}:${mesh.port}`,
-      siblings: [...siblings.values()].map((s) => ({ node: s.node, addr: s.addr, peers: s.peers, lastSeen: s.lastSeen })),
+      siblings: [...siblings.values()].map((s) => ({ node: s.node, addr: s.addr, peers: s.peers, lastSeen: s.lastSeen, healthy: siblingHealthy.get(s.node) ?? null })),
+      discovered_unenrolled: [...discoveredUnenrolled],
       outbox: c("SELECT COUNT(*) AS n FROM outbox") } } : { mesh: null }),
   });
 }
@@ -695,7 +814,7 @@ async function localFetch(req: Request): Promise<Response> {
       case "/poll-messages": return Response.json(handlePoll(body, req));
       case "/ack": return Response.json(handleAck(body, req));
       case "/complete": return Response.json(handleComplete(body, req));
-      case "/message-status": return Response.json(await handleStatus(body));
+      case "/message-status": return Response.json(await handleStatus(body, req));
       case "/unregister": return Response.json(handleUnregister(body, req));
       default: return Response.json({ error: "not found" }, { status: 404 });
     }
@@ -705,7 +824,9 @@ async function localFetch(req: Request): Promise<Response> {
   }
 }
 
+reconcileOrphans();
 cleanStalePeers();
+backfillCardNames();
 setInterval(cleanStalePeers, Math.max(500, Math.min(STALE_MS, 30_000)));
 
 Bun.serve({ port: PORT, hostname: LOCAL_BIND, fetch: localFetch });
