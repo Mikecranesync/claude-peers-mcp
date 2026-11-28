@@ -93,6 +93,7 @@ class Peer:
             body.update({"protocol": 2, "name": self.name})
         s, r = http(self.b.port, "/register", body)
         assert s == 200, (s, r)
+        self.last_reg = r
         self.id, self.token = r["id"], r.get("token")
         return r
 
@@ -362,8 +363,7 @@ def scenarios(R):
         R.checks.append({"check": "legacy_client_can_send", "pass": bool(r_.get("ok")), "http": s_})
         # conflicting assignment: a second live session claims an existing live name
         X = Peer(R.n1, "worker-b", 2); R.peers.append(X)
-        _, rr = http(R.n1.port, "/register", {"pid": X.proc.pid, "cwd": "/tmp", "git_root": None, "tty": None,
-                                             "summary": "", "protocol": 2, "name": "worker-b"})
+        rr = X.last_reg
         R.checks.append({"check": "duplicate_live_name_refused", "pass": rr.get("name") is None and "held" in (rr.get("name_error") or ""),
                          "detail": rr.get("name_error")})
         # completion state is visible to the sender
@@ -394,6 +394,13 @@ def scenarios(R):
     R.checks.append({"check": "mailbox_read_requires_peer_token", "pass": not stolen, "http": s})
     s, r = http(R.n1.port, "/send-message", {"from_id": B.id, "to_id": A.id, "text": "HX-spoof0000000"})
     R.checks.append({"check": "send_as_other_peer_rejected", "pass": not r.get("ok"), "http": s})
+
+    if R.proto >= 2:
+        s, r = http(R.n1.port, "/register", {"pid": B.proc.pid, "cwd": "/tmp", "git_root": None, "tty": None,
+                                            "summary": "", "protocol": 2, "name": "worker-b"})
+        tok = "HX-afterspoof01"; R.send(R.n1, A, "name:worker-b", tok)
+        got = any(tok in m.get("text", "") for m in B.poll())
+        R.checks.append({"check": "evict_by_pid_spoof_refused", "pass": s == 409 and got, "http": s})
 
     # Stale peer detection
     D.die(); time.sleep(3.5)

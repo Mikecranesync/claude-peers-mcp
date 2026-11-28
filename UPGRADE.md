@@ -84,13 +84,13 @@ Server (`server.ts`, protocol 2 client):
 | explicit rejections (unknown recipient) | 3 | 3 |
 | partition (far node down then back) p50 | 24.6 s | 1.4 s |
 | cross-node normal p50 | delivered only after next 30 s sibling refresh | 0.32 s |
-| security checks | 4/7 pass (mailbox readable and sender spoofable without auth) | 11/11 pass |
+| security checks | 4/7 pass (mailbox readable and sender spoofable without auth) | 12/12 pass (adds: eviction by spoofed pid refused) |
 
 Per scenario (baseline → candidate): recipient restart 10 lost → 0; crash after poll 10 lost → 0; own-node id 5 stuck → 0;
 remote recipient restart 5 lost → 0; retry 10 duplicates → 0; offline-by-name unsupported → 5/5; broker restart 0 → 0;
 3 simultaneous senders 0 → 0; 3 concurrent pollers on one mailbox 0 dupes → 0.
 
-End-to-end (`bun test tests/`, real `server.ts` processes over MCP stdio): **6/6 pass** — sent→acknowledged→completed;
+End-to-end (`bun test tests/`, real `server.ts` processes over MCP stdio): **7/7 pass** — sent→acknowledged→completed;
 mail to a role survives the recipient restarting; channel push exactly once + ack; second live claimant refused;
 unknown recipient fails loudly; **old v1 server.ts still works against the new broker**.
 

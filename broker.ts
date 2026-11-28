@@ -459,7 +459,16 @@ function handleRegister(body: any) {
   const proto = Number(body.protocol) >= 2 ? 2 : 1;
   if (REQUIRE_TOKEN && proto < 2) throw new HttpError(426, "protocol 2 client required (upgrade server.ts)");
   const existing = q.peerByPid.get(body.pid) as PeerRow | null;
-  if (existing) retirePeer(existing, "same process re-registered");
+  if (existing) {
+    // The pid is only a number in the request body. A live protocol-2 registration may be replaced only by
+    // someone holding its token — otherwise any local process could evict a session and then claim its name.
+    if (existing.protocol >= 2 && pidAlive(existing.pid)) {
+      const t = body.token ? String(body.token) : "";
+      if (!t || !existing.token_hash || !safeEq(sha256(t), existing.token_hash))
+        throw new HttpError(409, `pid ${body.pid} is already registered as ${existing.id}; re-registering it requires that session's token`);
+    }
+    retirePeer(existing, "same process re-registered");
+  }
   const id = generateId();
   const token = proto >= 2 ? randomBytes(24).toString("hex") : null;
   q.insertPeer.run(id, body.pid, body.cwd ?? "", body.git_root ?? null, body.tty ?? null, body.summary ?? "", now, now,

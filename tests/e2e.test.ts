@@ -111,3 +111,14 @@ test("protocol-1 (old) server.ts still works against this broker", async () => {
   expect(await call(legacy, "check_messages")).toContain("hello-old-client");
   await legacy.c.close(); await a.c.close();
 }, 20000);
+
+test("client without channel push: buffered mail is shown once and acked (no redelivery)", async () => {
+  const a = await session("sender7"), r = await session("worker7");   // no channel capability
+  const uid = uidOf(await call(a, "send_message", { to_id: "name:worker7", message: "buffered-once" }));
+  await Bun.sleep(2200);                               // poll loop claims + buffers; lease (1.5 s) expires meanwhile
+  expect(await call(r, "check_messages")).toContain("buffered-once");
+  expect(await status(a, uid)).toBe("ACKNOWLEDGED");
+  await Bun.sleep(2200);                               // past another lease: must not come back
+  expect(await call(r, "check_messages")).toBe("No new messages.");
+  await a.c.close(); await r.c.close();
+}, 20000);

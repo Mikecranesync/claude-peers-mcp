@@ -116,9 +116,10 @@ function getTty(): string | null {
 }
 
 let registering: Promise<void> | null = null;
-async function register(): Promise<void> {
+async function register(priorToken: string | null = null): Promise<void> {
   const reg = await brokerFetch<{ id: string; token: string | null; name: string | null; name_error?: string; protocol?: number }>(
-    "/register", { pid: process.pid, cwd: myCwd, git_root: myGitRoot, tty: myTty, summary: mySummary, protocol: 2, name: myName ?? undefined },
+    "/register", { pid: process.pid, cwd: myCwd, git_root: myGitRoot, tty: myTty, summary: mySummary, protocol: 2, name: myName ?? undefined,
+      token: priorToken ?? undefined },
     { auth: false, retries: 3 });
   myId = reg.id;
   myToken = reg.token;
@@ -128,7 +129,7 @@ async function register(): Promise<void> {
   log(`Registered as peer ${myId}${myName ? ` (name ${myName})` : ""}`);
 }
 async function reRegister(why: string) {
-  if (!registering) registering = (async () => { log(`re-registering: ${why}`); myId = null; myToken = null; await register(); })()
+  if (!registering) registering = (async () => { log(`re-registering: ${why}`); const prior = myToken; myId = null; myToken = null; await register(prior); })()
     .finally(() => { registering = null; });
   await registering;
 }
@@ -228,8 +229,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       case "check_messages": {
         const polled = await brokerFetch<{ messages: InMsg[] }>("/poll-messages", { id: myId });
-        const all = [...buffered.splice(0), ...fresh(polled.messages)];
-        await ack([...polled.messages.map((m) => m.id)]); // handed over now (dupes acked too)
+        const held = buffered.splice(0);
+        // Buffered and freshly polled mail both pass the same dedupe, and BOTH get acked now that they are handed over.
+        const all = fresh([...held, ...polled.messages]);
+        await ack([...new Set([...held, ...polled.messages].map((m) => m.id))]);
         if (!all.length) return text("No new messages.");
         return text(`${all.length} new message(s):\n\n${all.map(fmt).join("\n\n---\n\n")}`);
       }
