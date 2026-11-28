@@ -2,10 +2,18 @@
 
 Branch `candidate/reliability-v2` on `Mikecranesync/claude-peers-mcp`. Base: `ecfc92e` (what CHARLIE runs live;
 BRAVO runs byte-identical `broker.ts`/`server.ts` as *uncommitted edits* on upstream `fc26491`; ALPHA was offline).
-Version string: `2.0.0-rc4`, protocol 2. Status: **candidate — not deployed**. rc1 had an independent Codex review
+Version string: `2.0.0-rc5`, protocol 2. Status: **candidate — not deployed**. rc1 had an independent Codex review
 (0 BLOCKER / 10 HIGH / 9 MEDIUM); rc2 fixed all 19 (§3b). The second review, of rc2, found 0 BLOCKER / 8 HIGH / 12 MEDIUM;
 rc3 fixed all 8 HIGH and 10 of the 12 MEDIUM, and documented the other 2 as accepted risks (§3c). The third review, of rc3,
-found 0 BLOCKER / 7 HIGH / 9 MEDIUM / 1 LOW; rc4 fixes all 7 HIGH, the LOW and 5 MEDIUM, and lists what remains (§3d, §8).
+found 0 BLOCKER / 7 HIGH / 9 MEDIUM / 1 LOW; rc4 fixed all 7 HIGH, the LOW and 5 MEDIUM. The fourth review, of rc4 (asked for new issues only), found 0 BLOCKER / 3 HIGH /
+5 MEDIUM / 1 LOW, all narrow; rc5 fixes all of them (§3e). Remaining risks are listed in §8.
+
+| review | of | BLOCKER | HIGH | MEDIUM | LOW |
+|---|---|---|---|---|---|
+| 1 | rc1 | 0 | 10 | 9 | 0 |
+| 2 | rc2 | 0 | 8 | 12 | 0 |
+| 3 | rc3 | 0 | 7 | 9 | 1 |
+| 4 | rc4 (new issues only) | 0 | 3 | 5 | 1 |
 
 ## 1. What we run today (inventory, 2026-11-28)
 
@@ -146,6 +154,18 @@ local idempotency, which rc1 already had.
 | M a successor woke before old-role mail became claimable | the sweep wakes the role when it returns mail | — |
 | M unreadable enrollment file dropped protection | fails closed (503 on bind) | "unreadable role enrollment file" ✔ |
 
+## 3e. rc5 — fixes for the review of rc4
+
+- H channel pushes ACKed before stdout finished → pushes now use the per-write callback as well.
+- H cancellation during the response write still ACKed → the abort is recorded on the pending batch; the write path releases instead of ACKing.
+- H crash between peer insert and mailbox transfer → one transaction, and a same-instance resume heals an interrupted transfer (test ✔).
+- M enrollment read errors and invalid structure → fail closed; only a missing file means "no enrolled roles" (tests ✔).
+- M re-upgrade with a pre-bound successor → departed legacy holders' mail is recovered regardless (covered by the backfill path).
+- M first name-send to a v1 sibling looked queued → name sends always carry `name:<slug>` in `to_id`; v1 rejects loudly (test ✔).
+- M status hidden from a re-registered sender → authorised by the stable process identity (test ✔).
+- M a malformed wake config could fail a committed send → validated and isolated (test ✔).
+- L test-count claims → corrected below.
+
 ## 4. Measurements (identical harness, CHARLIE, loopback-isolated brokers, failure injection)
 
 `tests/harness/harness.py` — two meshed brokers (n1/n2) with throwaway HOME/DB, fake sessions, 15 scenarios, final
@@ -166,7 +186,7 @@ Per scenario (baseline → candidate): recipient restart 10 lost → 0; crash af
 remote recipient restart 5 lost → 0; retry 10 duplicates → 0; offline-by-name unsupported → 5/5; broker restart 0 → 0;
 3 simultaneous senders 0 → 0; 3 concurrent pollers on one mailbox 0 dupes → 0.
 
-Automated tests (`bun test tests/`): **29/29 pass** at rc4 (25 at rc3, 18 at rc2) — 8 end-to-end (real `server.ts` processes over MCP stdio) + 10 broker
+Automated tests (`bun test tests/`): **34/34 pass** at rc5 (26 broker regression + 8 end-to-end; 29 at rc4, 25 at rc3, 18 at rc2) — 8 end-to-end (real `server.ts` processes over MCP stdio) + 10 broker
 regression tests. End-to-end coverage: — sent→acknowledged→completed;
 mail to a role survives the recipient restarting; channel push exactly once + ack; second live claimant refused;
 unknown recipient fails loudly; **old v1 server.ts still works against the new broker**.

@@ -360,6 +360,70 @@ test("an unreadable role enrollment file fails closed", async () => {
   const b = await broker({}, { home });
   const p = await peer(b, "mira-sprint-coordinator");
   expect(p.reg.name).toBeNull();
-  expect(p.reg.name_error).toContain("unreadable");
+  expect(p.reg.name_error).toContain("refusing to bind names");
   p.proc.kill(); await b.kill();
+}, 20000);
+
+test("enrollment file with an invalid structure fails closed", async () => {
+  const home = mkdtempSync(join(tmpdir(), "peers-bt-"));
+  writeFileSync(join(home, ".claude-peers-roles.json"), JSON.stringify(["mira-sprint-coordinator"]));
+  const b = await broker({}, { home });
+  const p = await peer(b, "anything");
+  expect(p.reg.name).toBeNull();
+  expect(p.reg.name_error).toContain("invalid");
+  p.proc.kill(); await b.kill();
+}, 20000);
+
+test("a name-addressed send to a v1 sibling fails loudly instead of queueing for days", async () => {
+  const [v2, v1] = await meshPair(undefined, V1);
+  await Bun.sleep(400);
+  const a = await peer(v2, "sender");
+  const r = await post(v2, "/send-message", { from_id: a.id, to_id: "name:somebody@nb", text: "x", client_msg_id: "n1" }, a.token);
+  expect(r.body.ok).toBe(false);
+  a.proc.kill(); await v2.kill(); await v1.kill();
+}, 30000);
+
+test("a sender that re-registers (same process) can still read the status of what it sent", async () => {
+  const b = await broker({ CLAUDE_PEERS_HEARTBEAT_STALE_MS: "600" });
+  const w = await peer(b, "worker");
+  const proc = sleeper();
+  const body = { pid: proc.pid, cwd: "/t", git_root: null, tty: null, summary: "", protocol: 2, instance_id: "inst-s" };
+  const first = await post(b, "/register", body);
+  const uid = (await post(b, "/send-message", { from_id: first.body.id, to_id: w.id, text: "tracked", client_msg_id: "t1" }, first.body.token)).body.msg_uid;
+  for (let i = 0; i < 6; i++) { await post(b, "/heartbeat", { id: w.id }, w.token); await Bun.sleep(250); } // sender silent → retired
+  const again = await post(b, "/register", body);
+  const st = await post(b, "/message-status", { id: again.body.id, msg_ids: [uid] }, again.body.token);
+  expect(st.body.statuses[0].status).toBe("sent");
+  proc.kill(); w.proc.kill(); await b.kill();
+}, 20000);
+
+test("a malformed wake config never fails a committed send (no duplicate on retry)", async () => {
+  const home = mkdtempSync(join(tmpdir(), "peers-bt-"));
+  writeFileSync(join(home, ".claude-peers-wake.json"), "null");
+  const b = await broker({ CLAUDE_PEERS_WAKE: "1" }, { home });
+  const a = await peer(b, "sender"), w = await peer(b, "codex-w");
+  const r = await post(b, "/send-message", { from_id: a.id, to_id: "name:codex-w", text: "once" }, a.token);
+  expect(r.status).toBe(200);
+  expect((await post(b, "/poll-messages", { id: w.id }, w.token)).body.messages.length).toBe(1);
+  a.proc.kill(); w.proc.kill(); await b.kill();
+}, 20000);
+
+test("an interrupted mailbox transfer heals on the next same-instance register", async () => {
+  const b = await broker();
+  const a = await peer(b, "sender");
+  const proc = sleeper();
+  const body = { pid: proc.pid, cwd: "/t", git_root: null, tty: null, summary: "", protocol: 2, instance_id: "inst-h" };
+  const first = await post(b, "/register", body);
+  await b.kill();
+  const d = new Database(b.db);                                   // simulate: old id retired, transfer never ran
+  d.run(`INSERT INTO messages (from_id, to_id, text, sent_at, delivered, msg_uid, status) VALUES (?, 'oldid001', 'left-behind', ?, 0, 'testnode:heal-1', 'queued')`,
+    [a.id, new Date().toISOString()]);
+  d.run(`INSERT INTO retired_instances (instance_hash, peer_id, retired_at) VALUES (?, 'oldid001', ?)`,
+    [new Bun.CryptoHasher("sha256").update("inst-h").digest("hex"), new Date().toISOString()]);
+  d.close();
+  await b.restart();
+  const resumed = await post(b, "/register", body);
+  expect(resumed.body.id).toBe(first.body.id);
+  expect((await post(b, "/poll-messages", { id: resumed.body.id }, resumed.body.token)).body.messages.map((m: any) => m.text)).toEqual(["left-behind"]);
+  proc.kill(); a.proc.kill(); await b.kill();
 }, 20000);

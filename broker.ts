@@ -36,7 +36,7 @@ import { hostname } from "node:os";
 import { timingSafeEqual, randomBytes, createHash, randomUUID } from "node:crypto";
 
 const PROTOCOL = 2;
-const VERSION = "2.0.0-rc4";
+const VERSION = "2.0.0-rc5";
 const num = (k: string, d: number) => {
   const v = parseInt(process.env[k] ?? "", 10);
   return Number.isFinite(v) && v >= 0 ? v : d;
@@ -264,7 +264,7 @@ function backfillCardNames() {
   for (const p of q.allPeers.all() as PeerRow[]) {
     if (p.name || peerAlive(p)) continue;
     const n = parseCardName(p.summary);
-    if (n && !taken.has(n)) deadByName.set(n, [...(deadByName.get(n) ?? []), p]);
+    if (n) deadByName.set(n, [...(deadByName.get(n) ?? []), p]);
   }
   for (const [name, holders] of deadByName) {
     if (holders.length !== 1) continue;
@@ -344,9 +344,17 @@ function parseCardName(summary: string): string | null {
 
 function roleSecrets(): Record<string, string> {
   let raw: string;
-  try { raw = readFileSync(ROLES_CONFIG, "utf8"); } catch { return {}; }       // no file: no enrolled roles
-  try { const j = JSON.parse(raw); if (j && typeof j === "object") return j; } catch { /* fall through */ }
-  throw new HttpError(503, `role enrollment file ${ROLES_CONFIG} is unreadable; refusing to bind names until it is fixed`);
+  try { raw = readFileSync(ROLES_CONFIG, "utf8"); }
+  catch (e: any) {
+    if (e?.code === "ENOENT") return {};                                        // intentionally absent: no enrolled roles
+    throw new HttpError(503, `role enrollment file ${ROLES_CONFIG} can't be read (${e?.code ?? e}); refusing to bind names`);
+  }
+  let j: any;
+  try { j = JSON.parse(raw); } catch { j = undefined; }
+  const valid = j && typeof j === "object" && !Array.isArray(j) &&
+    Object.entries(j).every(([k, v]) => NAME_RE.test(k) && typeof v === "string" && /^[0-9a-f]{64}$/i.test(v));
+  if (!valid) throw new HttpError(503, `role enrollment file ${ROLES_CONFIG} is invalid; refusing to bind names until it is fixed`);
+  return j;
 }
 
 /** Bind `name` to `peer`. A different LIVE holder wins (409); a dead holder is retired first. An enrolled name
@@ -405,12 +413,18 @@ function pendingFor(name: string): number {
     .get(name, holder?.id ?? "\u0000") as { n: number }).n;
 }
 function wakeTargets(): Record<string, { kind: string; thread?: string; resume?: boolean; remote?: string }> {
-  try { return JSON.parse(readFileSync(WAKE_CONFIG, "utf8")); } catch { return {}; }
+  try {
+    const j = JSON.parse(readFileSync(WAKE_CONFIG, "utf8"));
+    return j && typeof j === "object" && !Array.isArray(j) ? j : {};
+  } catch { return {}; }
 }
 function wakeName(name: string | null) {
+  try { wakeNameInner(name); } catch (e) { log(`wake ${name} skipped: ${String(e)}`); } // never fails a committed send
+}
+function wakeNameInner(name: string | null) {
   if (!WAKE_ENABLED || !name) return;
   const t = wakeTargets()[name];
-  if (!t || t.kind !== "codex" || !t.thread) return;
+  if (!t || typeof t !== "object" || t.kind !== "codex" || typeof t.thread !== "string" || !t.thread) return;
   const since = Date.now() - (lastWake.get(name) ?? 0);
   if (since < WAKE_THROTTLE_MS) {
     // Coalesce: one follow-up at the end of the window, only if mail is still waiting then.
@@ -577,9 +591,8 @@ async function deliverOutboxRowInner(stale: any): Promise<{ status: string; erro
       return { status: "dead", error: e.message };
     }
   }
-  const v1Sibling = (siblings.get(row.to_node)?.protocol ?? 2) < 2;
   const payload = { from_id: row.from_id, from_name: row.from_name ?? undefined,
-    to_id: row.to_name && v1Sibling ? `name:${row.to_name}` : row.to_id, to_name: row.to_name, text: row.text,
+    to_id: row.to_name ? `name:${row.to_name}` : row.to_id, to_name: row.to_name, text: row.text,
     origin: row.msg_uid, sent_at: row.sent_at };
   try {
     if (!siblings.has(row.to_node)) await refreshSiblings();
@@ -633,6 +646,13 @@ function storeLocal(a: { from_id: string; to: Address; text: string; sender_key:
 
 // --- Request handlers (local API) ---
 
+/** Move mail left on earlier (retired) registrations of the same process instance to `id`. Call inside a transaction. */
+function reclaimRetired(id: string, instanceHash: string) {
+  db.run(`UPDATE messages SET to_id = ?, claim_until = NULL, status = CASE WHEN status = 'claimed' THEN 'queued' ELSE status END
+    WHERE status IN ('queued','claimed') AND to_id IN (SELECT peer_id FROM retired_instances WHERE instance_hash = ?)`, [id, instanceHash]);
+  db.run(`DELETE FROM retired_instances WHERE instance_hash = ?`, [instanceHash]);
+}
+
 function handleRegister(body: any) {
   const now = nowIso();
   const proto = Number(body.protocol) >= 2 ? 2 : 1;
@@ -652,8 +672,11 @@ function handleRegister(body: any) {
       if (sameInstance || hasToken) {
         // Idempotent: same peer id, same mailbox; only the token rotates (the client uses the latest response).
         const token = randomBytes(24).toString("hex");
-        db.run(`UPDATE peers SET token_hash = ?, instance_hash = COALESCE(?, instance_hash), last_seen = ?, protocol = 2 WHERE id = ?`,
-          [sha256(token), instanceHash, now, existing.id]);
+        db.transaction(() => {
+          db.run(`UPDATE peers SET token_hash = ?, instance_hash = COALESCE(?, instance_hash), last_seen = ?, protocol = 2 WHERE id = ?`,
+            [sha256(token), instanceHash, now, existing.id]);
+          if (instanceHash) reclaimRetired(existing.id, instanceHash); // heal an interrupted earlier transfer
+        })();
         let name = existing.name, name_error: string | undefined;
         const wanted = body.name ? String(body.name).toLowerCase() : parseCardName(body.summary ?? "");
         if (wanted && wanted !== existing.name) {
@@ -666,16 +689,12 @@ function handleRegister(body: any) {
   }
   const id = generateId();
   const token = proto >= 2 ? randomBytes(24).toString("hex") : null;
-  q.insertPeer.run(id, body.pid, body.cwd ?? "", body.git_root ?? null, body.tty ?? null, body.summary ?? "", now, now,
-    null, token ? sha256(token) : null, proto, instanceHash);
+  db.transaction(() => {
+    q.insertPeer.run(id, body.pid, body.cwd ?? "", body.git_root ?? null, body.tty ?? null, body.summary ?? "", now, now,
+      null, token ? sha256(token) : null, proto, instanceHash);
+    if (instanceHash) reclaimRetired(id, instanceHash);
+  })();
   const peer = q.peer.get(id) as PeerRow;
-  if (instanceHash) {
-    db.transaction(() => {
-      db.run(`UPDATE messages SET to_id = ?, claim_until = NULL, status = CASE WHEN status = 'claimed' THEN 'queued' ELSE status END
-        WHERE status IN ('queued','claimed') AND to_id IN (SELECT peer_id FROM retired_instances WHERE instance_hash = ?)`, [id, instanceHash]);
-      db.run(`DELETE FROM retired_instances WHERE instance_hash = ?`, [instanceHash]);
-    })();
-  }
   db.run(`DELETE FROM retired_instances WHERE retired_at < ?`, [new Date(Date.now() - TTL_MS).toISOString()]);
   let name: string | null = null;
   let name_error: string | undefined;
@@ -720,7 +739,7 @@ async function handleSendMessage(body: any, req: Request) {
   const to = parseAddress(String(body.to_id));
   // Stable across role changes and re-registration of the same process (instance_id); peer id for legacy clients.
   const senderKey = sender.instance_hash ? `inst:${sender.instance_hash}` : sender.id;
-  const cmid = body.client_msg_id ? String(body.client_msg_id).slice(0, 128) : null;
+  const cmid = body.client_msg_id ? String(body.client_msg_id).slice(0, 128) : (sender.instance_hash ? `auto:${randomUUID()}` : null);
   if (cmid) {
     const prior = q.dedupeGet.get(senderKey, cmid) as { msg_uid: string } | null;
     if (prior) {
@@ -812,7 +831,9 @@ function statusOf(uid: string): Record<string, unknown> & { status: string; node
 }
 
 function mayView(caller: PeerRow, uid: string): boolean {
-  const mine = new Set([caller.id, `${caller.id}@${NODE}`, ...(caller.name ? [`name:${caller.name}`, `name:${caller.name}@${NODE}`] : [])]);
+  if (caller.instance_hash && db.query(`SELECT 1 FROM sender_dedupe WHERE sender_key = ? AND msg_uid = ?`).get(`inst:${caller.instance_hash}`, uid)) return true;
+  const mine = new Set([caller.id, `${caller.id}@${NODE}`, ...(caller.instance_hash ? [`inst:${caller.instance_hash}`] : []),
+    ...(caller.name ? [`name:${caller.name}`, `name:${caller.name}@${NODE}`] : [])]);
   const m = q.msgByUid.get(uid) as any;
   if (m) return mine.has(m.from_id) || mine.has(m.sender_key) || m.to_id === caller.id || (!!caller.name && m.to_name === caller.name);
   const rows = [q.outboxByUid.get(uid), q.forwardedByUid.get(uid), q.deadByUid.get(uid)] as any[];

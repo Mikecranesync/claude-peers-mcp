@@ -181,7 +181,7 @@ function release(msgs: InMsg[]) { for (const m of msgs) inFlight.delete(keyOf(m)
 
 // --- ACK after the response write ---
 
-const pendingResponse = new Map<string | number, InMsg[]>();
+const pendingResponse = new Map<string | number, { batch: InMsg[]; aborted: boolean }>();
 function writeLine(json: string): Promise<void> {
   return new Promise((resolve, reject) => {
     try { process.stdout.write(json + "\n", (err) => (err ? reject(err) : resolve())); } catch (e) { reject(e); }
@@ -189,30 +189,32 @@ function writeLine(json: string): Promise<void> {
 }
 class AckingTransport extends StdioServerTransport {
   async send(message: any, options?: any): Promise<void> {
-    const batch = message && "id" in message ? pendingResponse.get(message.id) : undefined;
-    if (batch) pendingResponse.delete(message.id);
+    const entry = message && "id" in message ? pendingResponse.get(message.id) : undefined;
+    const isPush = message?.method === "notifications/claude/channel";
     try {
-      if (batch) await writeLine(JSON.stringify(message)); // per-write callback: the bytes reached stdout
+      // Per-write callback for anything whose delivery we ACK: the bytes reached stdout (or the write failed).
+      if (entry || isPush) await writeLine(JSON.stringify(message));
       else await super.send(message, options);
     } catch (e) {
-      if (batch) release(batch);
+      if (entry) { pendingResponse.delete(message.id); release(entry.batch); }
       throw e;
     }
-    if (!batch) return;
-    if ("error" in message) { release(batch); return; }
-    markShown(batch);
-    void ack(batch);
+    if (!entry) return;
+    pendingResponse.delete(message.id);
+    if ("error" in message || entry.aborted) { release(entry.batch); return; } // cancelled meanwhile: lease brings it back
+    markShown(entry.batch);
+    void ack(entry.batch);
   }
 }
 // A cancelled request never gets a response written: drop its batch so the lease can bring it back.
 setInterval(() => {
-  if (pendingResponse.size > 100) for (const [k, b] of pendingResponse) { release(b); pendingResponse.delete(k); }
+  if (pendingResponse.size > 100) for (const [k, e] of pendingResponse) { release(e.batch); pendingResponse.delete(k); }
 }, 60_000);
 
 // --- MCP ---
 
 const mcp = new Server(
-  { name: "claude-peers", version: "2.0.0-rc4" },
+  { name: "claude-peers", version: "2.0.0-rc5" },
   {
     capabilities: { experimental: { "claude/channel": {} }, tools: {} },
     instructions: `You are connected to the claude-peers network (Claude Code and Codex sessions on this and other fleet machines).
@@ -284,13 +286,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
         if (extra?.signal?.aborted) return text("cancelled", true);       // claimed but not ours: the lease returns it
         const { mine, dupes } = takeOwnership(polled.messages);
         extra?.signal?.addEventListener?.("abort", () => {
-          if (extra.requestId !== undefined && pendingResponse.get(extra.requestId) === mine) { pendingResponse.delete(extra.requestId); release(mine); }
+          const e = extra.requestId !== undefined ? pendingResponse.get(extra.requestId) : undefined;
+          if (e && e.batch === mine) e.aborted = true;        // the write path releases it instead of ACKing
+          else if (!e) release(mine);
         }, { once: true });
         if (dupes.length) void ack(dupes); // already shown in this process: confirm, never show twice
         if (!mine.length) return text("No new messages.");
         // Hand-over completes when the transport has written THIS response (see AckingTransport). Until then the batch
         // stays in flight; on cancellation or a failed write it is released and the lease brings it back.
-        if (extra?.requestId !== undefined) pendingResponse.set(extra.requestId, mine);
+        if (extra?.requestId !== undefined) pendingResponse.set(extra.requestId, { batch: mine, aborted: !!extra?.signal?.aborted });
         else { markShown(mine); void ack(mine); }
         return text(`${mine.length} new message(s):\n\n${mine.map(fmt).join("\n\n---\n\n")}`);
       }
