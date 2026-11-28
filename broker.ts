@@ -36,7 +36,7 @@ import { hostname } from "node:os";
 import { timingSafeEqual, randomBytes, createHash, randomUUID } from "node:crypto";
 
 const PROTOCOL = 2;
-const VERSION = "2.0.0-rc2";
+const VERSION = "2.0.0-rc3";
 const num = (k: string, d: number) => {
   const v = parseInt(process.env[k] ?? "", 10);
   return Number.isFinite(v) && v >= 0 ? v : d;
@@ -54,6 +54,9 @@ const REQUIRE_TOKEN = process.env.CLAUDE_PEERS_REQUIRE_TOKEN === "1";
 const WAKE_ENABLED = process.env.CLAUDE_PEERS_WAKE !== "0";
 const WAKE_CONFIG = process.env.CLAUDE_PEERS_WAKE_CONFIG ?? `${process.env.HOME}/.claude-peers-wake.json`;
 const WAKE_THROTTLE_MS = num("CLAUDE_PEERS_WAKE_THROTTLE_MS", 60_000);
+// Optional role enrollment: {"<name>": "<sha256 hex of the role secret>"}. A listed name can only be bound by a
+// caller presenting that secret (role_secret). Unlisted names stay first-come among this OS user's processes.
+const ROLES_CONFIG = process.env.CLAUDE_PEERS_ROLES_CONFIG ?? `${process.env.HOME}/.claude-peers-roles.json`;
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 // A protocol-2 server heartbeats every 15 s; a registration silent this long is treated as gone even if
 // its pid number is alive again (pid recycling).
@@ -131,13 +134,16 @@ addColumn("messages", "dead_reason", "TEXT");
 addColumn("outbox", "msg_uid", "TEXT");
 addColumn("outbox", "to_name", "TEXT");
 addColumn("outbox", "next_attempt_at", "INTEGER NOT NULL DEFAULT 0");
+addColumn("outbox", "from_name", "TEXT");
 // Legacy rows: v1 already delivered = acked; v1 undelivered stay queued.
-db.run("UPDATE messages SET status = 'acked' WHERE delivered = 1 AND status = 'queued'");
+db.run("UPDATE messages SET status = 'acked', claim_until = NULL WHERE delivered = 1 AND status IN ('queued','claimed')");
 db.run("UPDATE messages SET msg_uid = ? || ':' || id WHERE msg_uid IS NULL", [NODE]);
 db.run("UPDATE outbox SET msg_uid = ? || ':outbox:' || id WHERE msg_uid IS NULL", [NODE]);
 db.run(`CREATE UNIQUE INDEX IF NOT EXISTS messages_uid ON messages(msg_uid)`);
 db.run(`CREATE UNIQUE INDEX IF NOT EXISTS messages_origin ON messages(origin) WHERE origin IS NOT NULL`);
 db.run(`CREATE INDEX IF NOT EXISTS messages_inbox ON messages(to_id, status)`);
+db.run(`UPDATE peers SET name = NULL WHERE name IS NOT NULL AND rowid NOT IN (SELECT MIN(rowid) FROM peers WHERE name IS NOT NULL GROUP BY name)`);
+db.run(`CREATE UNIQUE INDEX IF NOT EXISTS peers_name ON peers(name) WHERE name IS NOT NULL`);
 db.run(`CREATE TABLE IF NOT EXISTS forwarded (
   msg_uid TEXT PRIMARY KEY, to_node TEXT NOT NULL, remote_uid TEXT, forwarded_at TEXT NOT NULL)`);
 addColumn("forwarded", "from_id", "TEXT");
@@ -169,14 +175,16 @@ const q = {
   msgById: db.prepare(`SELECT * FROM messages WHERE id = ?`),
   msgByUid: db.prepare(`SELECT * FROM messages WHERE msg_uid = ?`),
   msgByOrigin: db.prepare(`SELECT * FROM messages WHERE origin = ?`),
-  inbox: db.prepare(`SELECT * FROM messages WHERE to_id = ? AND attempts < ? AND (status = 'queued' OR (status = 'claimed' AND claim_until < ?))
+  inbox: db.prepare(`SELECT * FROM messages WHERE to_id = ? AND attempts < ? AND sent_at >= ?
+    AND (?5 IS NULL OR to_name IS NULL OR to_name = ?5)
+    AND (status = 'queued' OR (status = 'claimed' AND claim_until < ?4))
     ORDER BY id ASC LIMIT 200`),
   claim: db.prepare(`UPDATE messages SET status = 'claimed', claim_until = ?, attempts = attempts + 1 WHERE id = ?`),
   ackLegacy: db.prepare(`UPDATE messages SET status = 'acked', delivered = 1, acked_at = ?, attempts = attempts + 1 WHERE id = ?`),
   ack: db.prepare(`UPDATE messages SET status = 'acked', delivered = 1, acked_at = ?, claim_until = NULL
     WHERE id = ? AND to_id = ? AND status = 'claimed'`),
   complete: db.prepare(`UPDATE messages SET status = 'completed', delivered = 1, completed_at = ?, completion_note = ?,
-    acked_at = COALESCE(acked_at, ?) WHERE id = ? AND to_id = ? AND status IN ('claimed', 'queued', 'acked')`),
+    acked_at = COALESCE(acked_at, ?) WHERE id = ? AND to_id = ? AND status IN ('claimed', 'acked')`),
   readdressToName: db.prepare(`UPDATE messages SET to_id = '', claim_until = NULL,
     status = CASE WHEN status = 'claimed' THEN 'queued' ELSE status END
     WHERE to_id = ? AND status IN ('queued', 'claimed') AND to_name IS NOT NULL`),
@@ -184,8 +192,8 @@ const q = {
   adoptName: db.prepare(`UPDATE messages SET to_id = ? WHERE to_id = '' AND to_name = ? AND status IN ('queued', 'claimed')`),
   orphanUnnamed: db.prepare(`UPDATE messages SET claim_until = NULL, status = CASE WHEN status = 'claimed' THEN 'queued' ELSE status END
     WHERE to_id = ? AND status IN ('queued', 'claimed')`),
-  insertOutbox: db.prepare(`INSERT INTO outbox (to_node, to_id, from_id, text, sent_at, attempts, last_error, msg_uid, to_name, next_attempt_at)
-    VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, 0)`),
+  insertOutbox: db.prepare(`INSERT INTO outbox (to_node, to_id, from_id, text, sent_at, attempts, last_error, msg_uid, to_name, next_attempt_at, from_name)
+    VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, 0, ?)`),
   dueOutbox: db.prepare(`SELECT * FROM outbox WHERE next_attempt_at <= ? ORDER BY id ASC LIMIT 200`),
   deleteOutbox: db.prepare(`DELETE FROM outbox WHERE id = ?`),
   bumpOutbox: db.prepare(`UPDATE outbox SET attempts = attempts + 1, last_error = ?, next_attempt_at = ? WHERE id = ?`),
@@ -241,6 +249,19 @@ function reconcileOrphans() {
 
 /** One-time: bind names already announced in role cards (ROLE-CARD v1 | name=<slug>) by sessions from before the upgrade. */
 function backfillCardNames() {
+  // Dead pre-upgrade sessions first: give them their card name so retirement re-addresses their mail to the role.
+  const taken = new Set((q.allPeers.all() as PeerRow[]).map((p) => p.name).filter(Boolean) as string[]);
+  const deadByName = new Map<string, PeerRow[]>();
+  for (const p of q.allPeers.all() as PeerRow[]) {
+    if (p.name || peerAlive(p)) continue;
+    const n = parseCardName(p.summary);
+    if (n && !taken.has(n)) deadByName.set(n, [...(deadByName.get(n) ?? []), p]);
+  }
+  for (const [name, holders] of deadByName) {
+    if (holders.length !== 1) continue;
+    const liveClaimant = (q.allPeers.all() as PeerRow[]).some((p) => peerAlive(p) && parseCardName(p.summary) === name);
+    if (!liveClaimant) { q.setName.run(name, holders[0].id); taken.add(name); }
+  }
   const live = (q.allPeers.all() as PeerRow[]).filter((p) => peerAlive(p) && !p.name);
   const want = new Map<string, PeerRow[]>();
   for (const p of live) { const n = parseCardName(p.summary); if (n) want.set(n, [...(want.get(n) ?? []), p]); }
@@ -254,23 +275,36 @@ function backfillCardNames() {
 function cleanStalePeers() {
   for (const p of q.allPeers.all() as PeerRow[]) if (!peerAlive(p)) retirePeer(p, "process gone or heartbeat stale");
   reapExpired();
+  const cutoff = new Date(Date.now() - TTL_MS).toISOString();
+  for (const row of db.query(`SELECT * FROM outbox WHERE sent_at < ?`).all(cutoff) as any[]) {
+    if (delivering.has(row.id)) continue;
+    db.transaction(() => {
+      deadLetter(row.msg_uid, row.from_id, row.to_name ? `name:${row.to_name}` : row.to_id, row.to_node, row.text, `node ${row.to_node} unreachable for TTL`);
+      q.deleteOutbox.run(row.id);
+    })();
+  }
 }
 
 function reapExpired() {
+  // A holder that changed role keeps its in-flight claims until it ACKs (shown once) or the lease runs out;
+  // then the mail goes back to the role it was addressed to.
+  db.run(`UPDATE messages SET to_id = '', claim_until = NULL, status = 'queued'
+    WHERE status = 'claimed' AND claim_until < ? AND to_name IS NOT NULL
+      AND to_name IS NOT (SELECT name FROM peers WHERE peers.id = messages.to_id)`, [Date.now()]);
+  for (const p of q.allPeers.all() as PeerRow[]) if (p.name) q.adoptName.run(p.id, p.name);
   const cutoff = new Date(Date.now() - TTL_MS).toISOString();
-  const rows = db.query(`SELECT * FROM messages WHERE status IN ('queued','claimed') AND sent_at < ?`).all(cutoff) as MsgRow[];
+  const rows = db.query(`SELECT * FROM messages WHERE (status = 'queued' OR (status = 'claimed' AND claim_until < ?)) AND sent_at < ?`)
+    .all(Date.now(), cutoff) as MsgRow[];
   for (const m of rows) {
     const reason = m.to_id === "" ? `no session held name ${m.to_name} within TTL` :
       (q.peer.get(m.to_id) ? "not acknowledged within TTL" : "recipient session ended and had no stable name");
-    deadLetter(m.msg_uid, m.from_id, m.to_id || `name:${m.to_name}`, NODE, m.text, reason);
-    q.markDead.run(reason, m.id);
+    db.transaction(() => { deadLetter(m.msg_uid, m.from_id, m.to_id || `name:${m.to_name}`, NODE, m.text, reason); q.markDead.run(reason, m.id); })();
   }
   const stuck = db.query(`SELECT * FROM messages WHERE status IN ('queued','claimed') AND attempts >= ?`).all(MAX_ATTEMPTS) as MsgRow[];
   for (const m of stuck) {
     if (m.status === "claimed" && (m.claim_until ?? 0) > Date.now()) continue; // let the final lease run out
     const reason = `delivered ${m.attempts} times without acknowledgement`;
-    deadLetter(m.msg_uid, m.from_id, m.to_id, NODE, m.text, reason);
-    q.markDead.run(reason, m.id);
+    db.transaction(() => { deadLetter(m.msg_uid, m.from_id, m.to_id, NODE, m.text, reason); q.markDead.run(reason, m.id); })();
   }
 }
 
@@ -291,25 +325,35 @@ function parseCardName(summary: string): string | null {
   return m ? m[1].toLowerCase() : null;
 }
 
-/** Bind `name` to `peer`. A different LIVE holder wins (409); a dead holder is retired first. */
-function bindName(peer: PeerRow, name: string) {
+function roleSecrets(): Record<string, string> {
+  try { return JSON.parse(readFileSync(ROLES_CONFIG, "utf8")); } catch { return {}; }
+}
+
+/** Bind `name` to `peer`. A different LIVE holder wins (409); a dead holder is retired first. An enrolled name
+ *  (ROLES_CONFIG) needs its role secret. */
+function bindName(peer: PeerRow, name: string, roleSecret?: string) {
   if (!NAME_RE.test(name)) throw new HttpError(400, `invalid name ${name}`);
+  const enrolled = roleSecrets()[name];
+  if (enrolled && !(roleSecret && safeEq(sha256(String(roleSecret)), String(enrolled).toLowerCase())))
+    throw new HttpError(403, `name ${name} is enrolled; binding it needs its role secret`);
   const holder = q.peerByName.get(name) as PeerRow | null;
   if (holder && holder.id !== peer.id) {
     if (peerAlive(holder)) throw new HttpError(409, `name ${name} is held by live peer ${holder.id}`);
     retirePeer(holder, `name ${name} reclaimed by ${peer.id}`);
   }
-  const current = (q.peer.get(peer.id) as PeerRow | null)?.name ?? null;
   db.transaction(() => {
+    const now = q.peerByName.get(name) as PeerRow | null;            // re-check inside the write transaction
+    if (now && now.id !== peer.id) throw new HttpError(409, `name ${name} is held by peer ${now.id}`);
+    const current = (q.peer.get(peer.id) as PeerRow | null)?.name ?? null;
     if (current && current !== name) {
-      // Changing role: mail addressed to the old role goes back to that role, not with this session.
-      db.run(`UPDATE messages SET to_id = '', claim_until = NULL, status = CASE WHEN status = 'claimed' THEN 'queued' ELSE status END
-        WHERE to_id = ? AND to_name = ? AND status IN ('queued','claimed')`, [peer.id, current]);
+      // Changing role: QUEUED mail for the old role goes back to that role now. CLAIMED mail stays with this session
+      // until it ACKs (shown once) or the lease runs out (then reapExpired returns it to the role) — never both.
+      db.run(`UPDATE messages SET to_id = '' WHERE to_id = ? AND to_name = ? AND status = 'queued'`, [peer.id, current]);
     }
     q.setName.run(name, peer.id);
     q.adoptName.run(peer.id, name);
-  })();
-  wakeName(name);
+  }).immediate();
+  if (pendingFor(name) > 0) wakeName(name);
 }
 
 function bearer(req?: Request): string | undefined {
@@ -368,7 +412,7 @@ function wakeName(name: string | null) {
       if (code !== 0) lastWake.delete(name); // a failed wake must not block the next one
       log(`wake ${name} via codex queue → exit ${code}${err ? `: ${err}` : ""}`);
     });
-  } catch (e) { log(`wake ${name} failed: ${String(e)}`); }
+  } catch (e) { lastWake.delete(name); log(`wake ${name} failed: ${String(e)}`); }
 }
 
 // --- Mesh: siblings, auth, forwarding ---
@@ -476,8 +520,15 @@ function recipientMissing(e: any): boolean {
   return e?.status === 404 && /\bPeer \S+ not found\b/.test(String(e?.message ?? "")); // v1 sibling wording
 }
 
-/** Deliver one outbox row. Returns the resulting status; never throws. */
+const delivering = new Set<number>(); // outbox row ids with a delivery attempt in progress
+
+/** Deliver one outbox row (at most one attempt in flight per row). Returns the resulting status; never throws. */
 async function deliverOutboxRow(row: any): Promise<{ status: string; error?: string }> {
+  if (delivering.has(row.id)) return { status: "queued_remote", error: "delivery already in progress" };
+  delivering.add(row.id);
+  try { return await deliverOutboxRowInner(row); } finally { delivering.delete(row.id); }
+}
+async function deliverOutboxRowInner(row: any): Promise<{ status: string; error?: string }> {
   const target = row.to_name ? `name:${row.to_name}` : row.to_id;
   if (Date.now() - Date.parse(row.sent_at) > TTL_MS) {
     deadLetter(row.msg_uid, row.from_id, target, row.to_node, row.text, `node ${row.to_node} unreachable for TTL`);
@@ -488,8 +539,11 @@ async function deliverOutboxRow(row: any): Promise<{ status: string; error?: str
     // Persisted own-node rows (the pre-upgrade BRAVO bug): deliver locally.
     try {
       const to: Address = row.to_name ? { kind: "name", value: row.to_name, node: null } : { kind: "id", value: row.to_id, node: null };
-      const r = db.transaction(() => storeLocal({ from_id: row.from_id, to, text: row.text, sender_key: `outbox:${row.from_id}`, client_msg_id: null, origin: row.msg_uid }))();
-      q.deleteOutbox.run(row.id);
+      const r = db.transaction(() => {
+        const out = storeLocal({ from_id: row.from_id, to, text: row.text, sender_key: `outbox:${row.from_id}`, client_msg_id: null, origin: row.msg_uid });
+        q.deleteOutbox.run(row.id);
+        return out;
+      })();
       wakeName(r.to_name);
       return { status: r.waiting_for_name ? "waiting_for_name" : "queued" };
     } catch (e: any) {
@@ -498,7 +552,8 @@ async function deliverOutboxRow(row: any): Promise<{ status: string; error?: str
       return { status: "dead", error: e.message };
     }
   }
-  const payload = { from_id: row.from_id, to_id: row.to_id, to_name: row.to_name, text: row.text, origin: row.msg_uid, sent_at: row.sent_at };
+  const payload = { from_id: row.from_id, from_name: row.from_name ?? undefined, to_id: row.to_id, to_name: row.to_name, text: row.text,
+    origin: row.msg_uid, sent_at: row.sent_at };
   try {
     if (!siblings.has(row.to_node)) await refreshSiblings();
     const r = await deliverRemote(row.to_node, payload);
@@ -507,7 +562,7 @@ async function deliverOutboxRow(row: any): Promise<{ status: string; error?: str
     return { status: "forwarded" };
   } catch (e: any) {
     const msg = e instanceof Error ? e.message : String(e);
-    if (recipientMissing(e) || e?.status === 400) {
+    if (recipientMissing(e) || e?.code === "bad_request") {
       deadLetter(row.msg_uid, row.from_id, target, row.to_node, row.text, `rejected by ${row.to_node}: ${msg}`);
       q.deleteOutbox.run(row.id);
       return { status: "dead", error: msg };
@@ -567,8 +622,21 @@ function handleRegister(body: any) {
       const t = body.token ? String(body.token) : "";
       const sameInstance = !!instanceHash && !!existing.instance_hash && safeEq(instanceHash, existing.instance_hash);
       const hasToken = !!t && !!existing.token_hash && safeEq(sha256(t), existing.token_hash);
-      if (!sameInstance && !hasToken)
+      const credentialsCleared = !existing.token_hash; // downgrade-prep cleared them; the process re-enrolls
+      if (!sameInstance && !hasToken && !credentialsCleared)
         throw new HttpError(409, `pid ${body.pid} is already registered as ${existing.id}; re-registering it requires that session's token`);
+      if (sameInstance || hasToken || credentialsCleared) {
+        // Idempotent: same peer id, same mailbox; only the token rotates (the client uses the latest response).
+        const token = randomBytes(24).toString("hex");
+        db.run(`UPDATE peers SET token_hash = ?, instance_hash = COALESCE(?, instance_hash), last_seen = ?, protocol = 2 WHERE id = ?`,
+          [sha256(token), instanceHash, now, existing.id]);
+        let name = existing.name, name_error: string | undefined;
+        const wanted = body.name ? String(body.name).toLowerCase() : parseCardName(body.summary ?? "");
+        if (wanted && wanted !== existing.name) {
+          try { bindName(q.peer.get(existing.id) as PeerRow, wanted, body.role_secret); name = wanted; } catch (e: any) { name_error = e.message; }
+        }
+        return { id: existing.id, token, name, name_error, node: NODE, protocol: PROTOCOL, resumed: true };
+      }
     }
     retirePeer(existing, "same process re-registered");
   }
@@ -581,7 +649,7 @@ function handleRegister(body: any) {
   let name_error: string | undefined;
   const wanted = body.name ? String(body.name).toLowerCase() : parseCardName(body.summary ?? "");
   if (wanted) {
-    try { bindName(peer, wanted); name = wanted; } catch (e: any) { name_error = e.message; }
+    try { bindName(peer, wanted, body.role_secret); name = wanted; } catch (e: any) { name_error = e.message; }
   }
   return { id, token, name, name_error, node: NODE, protocol: PROTOCOL };
 }
@@ -591,7 +659,7 @@ function handleSetSummary(body: any, req: Request) {
   q.setSummary.run(body.summary ?? "", p.id);
   const card = parseCardName(body.summary ?? "");
   let name_error: string | undefined;
-  if (card && card !== p.name) { try { bindName(p, card); } catch (e: any) { name_error = e.message; } }
+  if (card && card !== p.name) { try { bindName(p, card, body.role_secret); } catch (e: any) { name_error = e.message; } }
   return { ok: true, name: (q.peer.get(p.id) as PeerRow).name, name_error };
 }
 
@@ -618,21 +686,26 @@ async function handleSendMessage(body: any, req: Request) {
   if (!body?.from_id || !body?.to_id || typeof body.text !== "string") throw new HttpError(400, "from_id, to_id and text are required");
   const sender = authPeer(body.from_id, body.token, req);
   const to = parseAddress(String(body.to_id));
-  const senderKey = sender.name ? `name:${sender.name}` : sender.id;
+  // Stable across role changes and re-registration of the same process (instance_id); peer id for legacy clients.
+  const senderKey = sender.instance_hash ? `inst:${sender.instance_hash}` : sender.id;
   const cmid = body.client_msg_id ? String(body.client_msg_id).slice(0, 128) : null;
   if (cmid) {
     const prior = q.dedupeGet.get(senderKey, cmid) as { msg_uid: string } | null;
-    if (prior) return { ok: true, msg_uid: prior.msg_uid, msg_id: prior.msg_uid, duplicate: true, status: statusOf(prior.msg_uid).status };
+    if (prior) {
+      const st = statusOf(prior.msg_uid);
+      if (st.status === "dead") return { ok: false, msg_uid: prior.msg_uid, duplicate: true, error: `already failed: ${st.detail ?? "dead"}` };
+      return { ok: true, msg_uid: prior.msg_uid, msg_id: prior.msg_uid, duplicate: true, status: st.status };
+    }
   }
   if (to.node) {
     if (!mesh) return { ok: false, error: `Peer ${body.to_id} is on another node and this broker is not meshed` };
     const uid = `${NODE}:${randomUUID()}`;
-    const fromQ = sender.name ? `name:${sender.name}@${NODE}` : `${sender.id}@${NODE}`;
+    const fromQ = `${sender.id}@${NODE}`; // v1 siblings can only reply to an id; v2 siblings also get from_name
     // Reserve the client id and persist the outbox row in one transaction, synchronously, before any network
     // I/O: a concurrent retry sees the reservation; a crash after the remote insert is retried with the SAME
     // origin, which the far broker de-duplicates (a v1 sibling ignores origin: at-least-once there).
     db.transaction(() => {
-      q.insertOutbox.run(to.node, to.kind === "id" ? to.value : "", fromQ, body.text, nowIso(), uid, to.kind === "name" ? to.value : null);
+      q.insertOutbox.run(to.node, to.kind === "id" ? to.value : "", fromQ, body.text, nowIso(), uid, to.kind === "name" ? to.value : null, sender.name);
       if (cmid) q.dedupePut.run(senderKey, cmid, uid, nowIso());
     })();
     const row = q.outboxByUid.get(uid) as any;
@@ -654,7 +727,7 @@ function handlePoll(body: any, req: Request) {
   const p = authPeer(body.id, body.token, req);
   q.touch.run(nowIso(), p.id);
   if (p.name) q.adoptName.run(p.id, p.name);
-  const rows = q.inbox.all(p.id, MAX_ATTEMPTS, Date.now()) as MsgRow[];
+  const rows = q.inbox.all(p.id, MAX_ATTEMPTS, new Date(Date.now() - TTL_MS).toISOString(), Date.now(), p.name) as MsgRow[];
   const leaseUntil = Date.now() + LEASE_MS;
   for (const m of rows) {
     if (p.protocol >= 2) q.claim.run(leaseUntil, m.id);
@@ -673,6 +746,7 @@ function handleAck(body: any, req: Request) {
   const p = authPeer(body.id, body.token, req);
   let acked = 0;
   for (const mid of ((body.msg_ids ?? []) as (number | string)[]).slice(0, 500)) {
+    if (p.protocol >= 2 && typeof mid !== "string") continue; // numeric row ids can be reused after a DB reset
     const row = resolveOwn(p, mid);
     if (row) acked += q.ack.run(nowIso(), row.id, p.id).changes;
   }
@@ -715,6 +789,7 @@ function mayView(caller: PeerRow, uid: string): boolean {
 
 async function handleStatus(body: any, req: Request) {
   const caller = authPeer(body.id, body.token, req);
+  if (caller.protocol < 2) throw new HttpError(403, "message status requires a protocol-2 session");
   const out = [];
   for (const uid of ((body.msg_ids ?? []) as string[]).slice(0, 200)) {
     if (!mayView(caller, String(uid))) { out.push({ msg_uid: String(uid), status: "unknown" }); continue; }
@@ -752,8 +827,14 @@ async function handleMesh(req: Request, path: string): Promise<Response> {
       return Response.json(live().map(publicPeer));
     case "/mesh/deliver": {
       const b = (await req.json()) as any;
-      if (!b?.from_id || (!b?.to_id && !b?.to_name) || typeof b.text !== "string") return Response.json({ ok: false, error: "bad request" }, { status: 400 });
-      const to: Address = b.to_name ? { kind: "name", value: String(b.to_name), node: null } : { kind: "id", value: String(b.to_id), node: null };
+      if (!b?.from_id || (!b?.to_id && !b?.to_name) || typeof b.text !== "string") return Response.json({ ok: false, error: "bad request", code: "bad_request" }, { status: 400 });
+      const rawTo = String(b.to_id ?? "");
+      const to: Address = b.to_name ? { kind: "name", value: String(b.to_name), node: null }
+        : rawTo.startsWith("name:") ? { kind: "name", value: rawTo.slice(5), node: null }   // forwarded by a v1 sibling
+        : { kind: "id", value: rawTo, node: null };
+      // Prefer the sender's role as the reply address when a v2 sibling tells us it (survives the sender restarting).
+      const originNode = String(b.from_id).includes("@") ? String(b.from_id).slice(String(b.from_id).lastIndexOf("@") + 1) : "";
+      if (b.from_name && originNode && NAME_RE.test(String(b.from_name))) b.from_id = `name:${b.from_name}@${originNode}`;
       try {
         const r = db.transaction(() => storeLocal({ from_id: String(b.from_id), to, text: b.text, sender_key: `mesh:${b.from_id}`, client_msg_id: null, origin: b.origin ?? null }))();
         if (!r.duplicate) wakeName(r.to_name);
@@ -825,8 +906,8 @@ async function localFetch(req: Request): Promise<Response> {
 }
 
 reconcileOrphans();
-cleanStalePeers();
 backfillCardNames();
+cleanStalePeers();
 setInterval(cleanStalePeers, Math.max(500, Math.min(STALE_MS, 30_000)));
 
 Bun.serve({ port: PORT, hostname: LOCAL_BIND, fetch: localFetch });

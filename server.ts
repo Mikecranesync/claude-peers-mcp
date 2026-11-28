@@ -8,7 +8,8 @@
  *   - Channel-capable clients: a background loop claims mail and pushes it; it is ACKed (by msg_uid) only after the
  *     notification was written to the MCP transport.
  *   - Clients without channel push: NO background claiming. Mail is claimed only when the agent calls
- *     check_messages, and ACKed after the tool result has been handed back (skipped if the request was cancelled).
+ *     check_messages, and ACKed only after the tool RESULT has been written to the MCP transport (never on
+ *     cancellation or a failed write: then the lease expires and the mail comes back).
  *   - If the session dies between hand-over and ACK, the lease expires and the role's next session gets it again
  *     (same msg_uid, marked as a redelivery). Within one process, a msg_uid is handed over at most once.
  *   - Registration is idempotent (instance_id); the active identity is replaced only after a successful response,
@@ -29,6 +30,7 @@ const HEARTBEAT_INTERVAL_MS = 15_000;
 const BROKER_SCRIPT = new URL("./broker.ts", import.meta.url).pathname;
 const SEEN_MAX = 5000;
 const INSTANCE_ID = randomUUID(); // stable for this process: makes a retried /register idempotent
+const ROLE_SECRET = process.env.CLAUDE_PEERS_ROLE_SECRET || undefined; // only for names enrolled in ~/.claude-peers-roles.json
 
 type InMsg = { id: number; msg_uid?: string; from_id: string; to_name?: string | null; text: string; sent_at: string; attempt?: number };
 const keyOf = (m: InMsg) => m.msg_uid ?? `v1:${m.id}`; // v1 brokers send no msg_uid
@@ -40,7 +42,7 @@ let myCwd = process.cwd();
 let myGitRoot: string | null = null;
 let myTty: string | null = null;
 let mySummary = "";
-const seen = new Set<string>();      // handed to the agent by THIS process (never hand over twice)
+const seen = new Map<string, boolean>(); // msg key → ACK confirmed? (handed to the agent by THIS process: never twice)
 const inFlight = new Set<string>();  // currently being handed over by one path (push or check_messages)
 
 function log(msg: string) { console.error(`[claude-peers] ${msg}`); }
@@ -116,7 +118,7 @@ async function register(): Promise<void> {
     try {
       const reg = await rawFetch<{ id: string; token: string | null; name: string | null; name_error?: string }>("/register", {
         pid: process.pid, cwd: myCwd, git_root: myGitRoot, tty: myTty, summary: mySummary, protocol: 2,
-        name: myName ?? undefined, instance_id: INSTANCE_ID, ...(myToken ? { token: myToken } : {}),
+        name: myName ?? undefined, instance_id: INSTANCE_ID, role_secret: ROLE_SECRET, ...(myToken ? { token: myToken } : {}),
       }, null);
       myId = reg.id; myToken = reg.token;
       if (reg.name) myName = reg.name;
@@ -150,9 +152,15 @@ function clientHasChannel(): boolean {
 
 async function ack(msgs: InMsg[]) {
   const uids = msgs.map((m) => m.msg_uid).filter((u): u is string => !!u);
-  if (!uids.length || !myToken) return; // v1 broker: rows were marked delivered at poll
-  try { await brokerFetch("/ack", { id: myId, msg_ids: uids }, { retries: 2 }); }
-  catch (e) { log(`ack failed (lease will expire; redelivery is suppressed in this process): ${String(e)}`); }
+  if (!uids.length || !myToken) { for (const m of msgs) if (seen.has(keyOf(m))) seen.set(keyOf(m), true); return; } // v1: delivered at poll
+  try {
+    await brokerFetch("/ack", { id: myId, msg_ids: uids }, { retries: 2 });
+    for (const m of msgs) if (seen.has(keyOf(m))) seen.set(keyOf(m), true);
+  } catch (e) { log(`ack failed (lease will expire; redelivery is suppressed in this process): ${String(e)}`); }
+}
+function evictSeen() {
+  if (seen.size <= SEEN_MAX) return;
+  for (const [k, confirmed] of seen) { if (seen.size <= SEEN_MAX) break; if (confirmed) seen.delete(k); } // never evict unconfirmed
 }
 
 /** Take ownership of messages for hand-over: skips ones already shown or being shown by the other path. */
@@ -166,18 +174,39 @@ function takeOwnership(msgs: InMsg[]): { mine: InMsg[]; dupes: InMsg[] } {
   return { mine, dupes };
 }
 function markShown(msgs: InMsg[]) {
-  for (const m of msgs) {
-    const k = keyOf(m);
-    inFlight.delete(k); seen.add(k);
-    if (seen.size > SEEN_MAX) seen.delete(seen.values().next().value as string);
-  }
+  for (const m of msgs) { const k = keyOf(m); inFlight.delete(k); if (!seen.has(k)) seen.set(k, false); }
+  evictSeen();
 }
 function release(msgs: InMsg[]) { for (const m of msgs) inFlight.delete(keyOf(m)); }
+
+// --- ACK after the response write ---
+
+const pendingResponse = new Map<string | number, InMsg[]>();
+class AckingTransport extends StdioServerTransport {
+  async send(message: any, options?: any): Promise<void> {
+    const batch = message && "id" in message ? pendingResponse.get(message.id) : undefined;
+    if (batch) pendingResponse.delete(message.id);
+    try {
+      await super.send(message, options);
+    } catch (e) {
+      if (batch) release(batch);
+      throw e;
+    }
+    if (!batch) return;
+    if ("error" in message) { release(batch); return; }
+    markShown(batch);
+    void ack(batch);
+  }
+}
+// A cancelled request never gets a response written: drop its batch so the lease can bring it back.
+setInterval(() => {
+  if (pendingResponse.size > 100) for (const [k, b] of pendingResponse) { release(b); pendingResponse.delete(k); }
+}, 60_000);
 
 // --- MCP ---
 
 const mcp = new Server(
-  { name: "claude-peers", version: "2.0.0-rc2" },
+  { name: "claude-peers", version: "2.0.0-rc3" },
   {
     capabilities: { experimental: { "claude/channel": {} }, tools: {} },
     instructions: `You are connected to the claude-peers network (Claude Code and Codex sessions on this and other fleet machines).
@@ -239,7 +268,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
       }
       case "set_summary": {
         mySummary = String(args.summary ?? "");
-        const r = await brokerFetch<any>("/set-summary", { id: myId, summary: mySummary });
+        const r = await brokerFetch<any>("/set-summary", { id: myId, summary: mySummary, role_secret: ROLE_SECRET });
         if (r.name) myName = r.name;
         return text(`Summary updated.${r.name ? ` Stable name: name:${r.name}` : ""}${r.name_error ? ` (name not claimed: ${r.name_error})` : ""}`);
       }
@@ -248,10 +277,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
         const { mine, dupes } = takeOwnership(polled.messages);
         if (dupes.length) void ack(dupes); // already shown in this process: confirm, never show twice
         if (!mine.length) return text("No new messages.");
-        markShown(mine);
-        // ACK after the result has been handed back to the client; skip if the request was cancelled
-        // (the lease then expires and the mail comes back).
-        setTimeout(() => { if (!extra?.signal?.aborted) void ack(mine); else { for (const m of mine) seen.delete(keyOf(m)); } }, 250);
+        // Hand-over completes when the transport has written THIS response (see AckingTransport). Until then the batch
+        // stays in flight; on cancellation or a failed write it is released and the lease brings it back.
+        if (extra?.requestId !== undefined) pendingResponse.set(extra.requestId, mine);
+        else { markShown(mine); void ack(mine); }
         return text(`${mine.length} new message(s):\n\n${mine.map(fmt).join("\n\n---\n\n")}`);
       }
       case "message_status": {
@@ -318,7 +347,7 @@ async function main() {
   await register();
   if (!mySummary) summaryPromise.then(async () => { if (mySummary && myId) { try { await brokerFetch("/set-summary", { id: myId, summary: mySummary }); } catch { /* */ } } });
 
-  await mcp.connect(new StdioServerTransport());
+  await mcp.connect(new AckingTransport());
   const pollTimer = setInterval(pollAndPush, POLL_INTERVAL_MS);
   const hb = setInterval(async () => { if (myId) { try { await brokerFetch("/heartbeat", { id: myId }); } catch { /* */ } } }, HEARTBEAT_INTERVAL_MS);
 

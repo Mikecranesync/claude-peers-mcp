@@ -2,8 +2,9 @@
 
 Branch `candidate/reliability-v2` on `Mikecranesync/claude-peers-mcp`. Base: `ecfc92e` (what CHARLIE runs live;
 BRAVO runs byte-identical `broker.ts`/`server.ts` as *uncommitted edits* on upstream `fc26491`; ALPHA was offline).
-Version string: `2.0.0-rc2`, protocol 2. Status: **candidate — not deployed**. rc1 had an independent Codex review
-(0 BLOCKER / 10 HIGH / 9 MEDIUM, `review/codex-review.out`); rc2 fixes all 19 findings, each with a regression test (§3b).
+Version string: `2.0.0-rc3`, protocol 2. Status: **candidate — not deployed**. rc1 had an independent Codex review
+(0 BLOCKER / 10 HIGH / 9 MEDIUM); rc2 fixed all 19 (§3b). The second review, of rc2, found 0 BLOCKER / 8 HIGH / 12 MEDIUM;
+rc3 fixes all 8 HIGH and 10 of the 12 MEDIUM, and documents the other 2 as accepted risks (§3c).
 
 ## 1. What we run today (inventory, 2026-11-28)
 
@@ -98,6 +99,34 @@ Server (`server.ts`, protocol 2 client):
 7 of the 10 new broker tests fail on rc1 and pass on rc2. The other 3 cover new tooling (the downgrade script and the CLI fix) and
 local idempotency, which rc1 already had.
 
+## 3c. rc3 — fixes for the independent review of rc2
+
+| rc2 finding | rc3 fix | regression test (fails on rc2) |
+|---|---|---|
+| H check_messages ACK raced the response write | ACK only once the transport has **written** the response (`AckingTransport`); on cancellation or a failed write, release the claim | — (needs a blocked transport; covered by construction) |
+| H immediate send and background flusher could both deliver to a v1 sibling | one in-flight delivery per outbox row (`delivering`) | "burst to a v1 sibling" (race not deterministic: passes on rc2 too) |
+| H idempotency key changed with role or re-registration | key = stable process `instance_id` | — |
+| H a retried /register re-issued the id and stranded unnamed mail | same instance → **same peer id and mailbox**, new token | "retried /register … same id and mailbox" ✔ |
+| H role change during a claimed hand-over → shown twice | claimed mail stays with the old holder until its ACK or lease expiry, then returns to the role; a peer only claims mail for its current role | "role change while a message is claimed" ✔ |
+| H any local process could take an offline role | optional **role enrollment** (`~/.claude-peers-roles.json`, `CLAUDE_PEERS_ROLE_SECRET`) | "enrolled role … role secret" ✔ |
+| H v1 recipient couldn't reply to a named v2 sender | reply address is id-qualified (v1-compatible) plus `from_name` for v2; v2 accepts `name:` forwarded by v1 | "mixed mesh … v1 reply comes back" ✔ |
+| H rollback → re-upgrade replayed mail | migration marks every `delivered=1` row final | "rollback then re-upgrade" ✔ |
+| M attempt/expiry/ack/complete edges | expired mail not claimable; outbox TTL sweep independent of backoff; atomic dead-letter; protocol-2 ACK by msg_uid only; complete only after claim/ack | harness + broker tests |
+| M retry of a dead send reported success | the retry returns the recorded failure | "retry of a send that already failed" ✔ |
+| M v1 role-card holder exited before upgrade | names of exited holders recovered before retirement | "pending mail of an exited role-card holder" ✔ |
+| M wake on empty adoption / sync spawn failure | wake after adoption only if mail waits; sync failure clears throttle | wake test |
+| M status for legacy callers | `/message-status` requires a protocol-2 session | status test |
+| M two brokers on one DB | unique index on names; holder check + bind in one IMMEDIATE transaction | — |
+| M seen-cache eviction could re-show unACKed mail | evict only entries whose ACK was confirmed | — |
+| M pre-upgrade backup via `cp` | `sqlite3 .backup` (§6) | — |
+| M re-upgrade locked healthy sessions out for ~5 min | a registration with cleared secrets may re-enroll | "rollback then re-upgrade" ✔ |
+
+**Accepted risks (documented, not fixed):**
+1. *PID start-time identity.* Liveness is pid plus a 5-minute heartbeat for protocol-2 sessions. A recycled pid can hold a
+   stale **legacy** role until that session's process exits. This only applies during the compatibility window.
+2. *Local trust boundary.* Tokens protect against mistakes and other tools, not against a hostile process running as the same OS
+   user, which can read `~/.claude-peers.db` directly. Roles that matter (the coordinator) can be enrolled with a role secret.
+
 ## 4. Measurements (identical harness, CHARLIE, loopback-isolated brokers, failure injection)
 
 `tests/harness/harness.py` — two meshed brokers (n1/n2) with throwaway HOME/DB, fake sessions, 15 scenarios, final
@@ -112,13 +141,13 @@ local idempotency, which rc1 already had.
 | explicit rejections (unknown recipient) | 3 | 3 |
 | partition (far node down then back) p50 | 24.6 s | 1.4 s |
 | cross-node normal p50 | delivered only after next 30 s sibling refresh | 0.32 s |
-| security checks | 4/7 pass (mailbox readable and sender spoofable without auth) | 14/14 pass at rc2 (adds: eviction by spoofed pid refused, status hidden from third parties, status requires auth) |
+| security checks | 4/7 pass (mailbox readable and sender spoofable without auth) | 14/14 pass at rc2 and rc3 (adds: eviction by spoofed pid refused, status hidden from third parties, status requires auth) |
 
 Per scenario (baseline → candidate): recipient restart 10 lost → 0; crash after poll 10 lost → 0; own-node id 5 stuck → 0;
 remote recipient restart 5 lost → 0; retry 10 duplicates → 0; offline-by-name unsupported → 5/5; broker restart 0 → 0;
 3 simultaneous senders 0 → 0; 3 concurrent pollers on one mailbox 0 dupes → 0.
 
-Automated tests (`bun test tests/`): **18/18 pass** at rc2 — 8 end-to-end (real `server.ts` processes over MCP stdio) + 10 broker
+Automated tests (`bun test tests/`): **25/25 pass** at rc3 (18 at rc2) — 8 end-to-end (real `server.ts` processes over MCP stdio) + 10 broker
 regression tests. End-to-end coverage: — sent→acknowledged→completed;
 mail to a role survives the recipient restarting; channel push exactly once + ack; second live claimant refused;
 unknown recipient fails loudly; **old v1 server.ts still works against the new broker**.
@@ -143,7 +172,8 @@ broker hook fired 0.26–1.0 s after send; Codex turn started 0.26–3.1 s; repl
 ## 6. Rollout (needs Mike's yes — it restarts a live service)
 
 Per node, CHARLIE then BRAVO (ALPHA when back), in a quiet minute:
-1. `cp ~/.claude-peers.db ~/.claude-peers.db.bak-$(date +%Y%m%d%H%M)` (stop nothing yet).
+1. WAL-consistent backup, then verify it: `sqlite3 ~/.claude-peers.db ".backup ~/.claude-peers.db.bak-$(date +%Y%m%d%H%M)"` and
+   `sqlite3 <backup> "PRAGMA integrity_check"` → `ok`.
 2. `cd ~/claude-peers-mcp && git fetch fork && git checkout <pinned sha>` (BRAVO first: `git stash` the uncommitted edits — they equal `ecfc92e`).
 3. `launchctl kickstart -k gui/$UID/com.factorylm.claude-peers-broker` (broker restart; ~1 s; sessions retry).
 4. Verify: `curl -s 127.0.0.1:7899/health` shows `"protocol":2`; `/health` on the sibling shows the other node; the stuck

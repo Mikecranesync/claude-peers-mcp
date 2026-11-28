@@ -370,7 +370,8 @@ def scenarios(R):
         r1 = R.send(R.n1, A, B.id, "HX-complete0001")
         _, pr = http(R.n1.port, "/poll-messages", {"id": B.id, "token": B.token}, token=B.token)
         mids = [m["id"] for m in pr.get("messages", []) if "HX-complete0001" in m["text"]]
-        http(R.n1.port, "/ack", {"id": B.id, "token": B.token, "msg_ids": mids}, token=B.token)
+        uids = [m["msg_uid"] for m in pr.get("messages", []) if "HX-complete0001" in m["text"]]
+        http(R.n1.port, "/ack", {"id": B.id, "token": B.token, "msg_ids": uids}, token=B.token)
         st1 = http(R.n1.port, "/message-status", {"id": A.id, "token": A.token, "msg_ids": [r1["msg_id"]]}, token=A.token)[1]["statuses"][0]["status"]
         http(R.n1.port, "/complete", {"id": B.id, "token": B.token, "msg_id": mids[0] if mids else -1, "note": "done"}, token=B.token)
         st2 = http(R.n1.port, "/message-status", {"id": A.id, "token": A.token, "msg_ids": [r1["msg_id"]]}, token=A.token)[1]["statuses"][0]["status"]

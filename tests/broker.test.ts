@@ -10,9 +10,9 @@ const ROOT = join(import.meta.dir, "..");
 let nextPort = 18100 + Math.floor(Math.random() * 600);
 
 type B = { port: number; home: string; db: string; kill: () => Promise<void>; restart: () => Promise<void> };
-async function broker(extra: Record<string, string> = {}, opts: { home?: string; script?: string; node?: string } = {}): Promise<B> {
+async function broker(extra: Record<string, string> = {}, opts: { home?: string; script?: string; node?: string; port?: number } = {}): Promise<B> {
   const home = opts.home ?? mkdtempSync(join(tmpdir(), "peers-bt-"));
-  const port = nextPort++;
+  const port = opts.port ?? nextPort++;
   const db = join(home, "p.db");
   const env = { ...process.env, HOME: home, CLAUDE_PEERS_PORT: String(port), CLAUDE_PEERS_DB: db, CLAUDE_PEERS_MESH: "0",
     CLAUDE_PEERS_WAKE: "0", CLAUDE_PEERS_STALE_MS: "500", CLAUDE_PEERS_NODE: opts.node ?? "testnode", ...extra } as Record<string, string>;
@@ -86,18 +86,21 @@ test("changing role releases pending mail for the old role to that role's next h
   for (const x of [a, p, q2]) x.proc.kill(); await b.kill();
 }, 20000);
 
-test("a retried /register after a lost response is idempotent; a stranger is refused", async () => {
+test("a retried /register after a lost response keeps the same id and mailbox; a stranger is refused", async () => {
   const b = await broker();
+  const a = await peer(b, "sender");
   const proc = sleeper();
-  const body = { pid: proc.pid, cwd: "/t", git_root: null, tty: null, summary: "", protocol: 2, name: "solo", instance_id: "inst-1" };
+  const body = { pid: proc.pid, cwd: "/t", git_root: null, tty: null, summary: "", protocol: 2, instance_id: "inst-1" }; // unnamed
   const first = await post(b, "/register", body);
+  await post(b, "/send-message", { from_id: a.id, to_id: first.body.id, text: "between-request-and-retry" }, a.token);
   const retry = await post(b, "/register", body);               // response of `first` "lost": same instance, no token
   expect(retry.status).toBe(200);
-  expect(retry.body.name).toBe("solo");
+  expect(retry.body.id).toBe(first.body.id);
   const stranger = await post(b, "/register", { ...body, instance_id: "someone-else" });
   expect(stranger.status).toBe(409);
-  expect((await post(b, "/poll-messages", { id: first.body.id }, first.body.token)).status).toBe(404); // old identity retired
-  proc.kill(); await b.kill();
+  const got = await post(b, "/poll-messages", { id: retry.body.id }, retry.body.token);
+  expect(got.body.messages.map((m: any) => m.text)).toEqual(["between-request-and-retry"]);
+  proc.kill(); a.proc.kill(); await b.kill();
 }, 20000);
 
 test("concurrent sends with one client_msg_id store exactly one message", async () => {
@@ -176,3 +179,126 @@ test("cli.ts send works against the protocol-2 broker", async () => {
   expect((await post(b, "/poll-messages", { id: w.id }, w.token)).body.messages.map((m: any) => m.text)).toEqual(["hello from cli"]);
   w.proc.kill(); await b.kill();
 }, 20000);
+
+
+function meshPair(aScript?: string, bScript?: string) {
+  const pa = nextPort++, pb = nextPort++;
+  const secret = "m".repeat(32);
+  const base = { CLAUDE_PEERS_MESH: "1", CLAUDE_PEERS_SECRET: secret, CLAUDE_PEERS_MESH_BIND: "127.0.0.1", CLAUDE_PEERS_DISCOVERY: "0", CLAUDE_PEERS_OUTBOX_MIN_MS: "200" };
+  return Promise.all([
+    broker({ ...base, CLAUDE_PEERS_SIBLINGS: `127.0.0.1:${pb}` }, { node: "na", port: pa, script: aScript }),
+    broker({ ...base, CLAUDE_PEERS_SIBLINGS: `127.0.0.1:${pa}` }, { node: "nb", port: pb, script: bScript }),
+  ]);
+}
+const V1 = join(ROOT, "broker.v1.legacy.ts");
+async function v1peer(b: B) {
+  const p = sleeper();
+  const r = await post(b, "/register", { pid: p.pid, cwd: "/t", git_root: null, tty: null, summary: "" });
+  return { proc: p, id: r.body.id as string };
+}
+
+test("role change while a message is claimed: shown once — to the old holder if it ACKs, else to the successor", async () => {
+  const b = await broker({ CLAUDE_PEERS_LEASE_MS: "300" });
+  const a = await peer(b, "sender"), p = await peer(b, "role-a");
+  await post(b, "/send-message", { from_id: a.id, to_id: "name:role-a", text: "acked-by-old" }, a.token);
+  await post(b, "/send-message", { from_id: a.id, to_id: "name:role-a", text: "expires-to-successor" }, a.token);
+  const claimed = (await post(b, "/poll-messages", { id: p.id }, p.token)).body.messages;
+  expect(claimed.length).toBe(2);
+  await post(b, "/set-summary", { id: p.id, summary: "ROLE-CARD v1 | name=role-b" }, p.token);
+  const q2 = await peer(b, "role-a");
+  expect((await post(b, "/poll-messages", { id: q2.id }, q2.token)).body.messages.length).toBe(0); // claims still valid
+  await post(b, "/ack", { id: p.id, msg_ids: [claimed[0].msg_uid] }, p.token);                       // old holder finishes one
+  await Bun.sleep(1200);                                                                              // the other lease expires
+  expect((await post(b, "/poll-messages", { id: p.id }, p.token)).body.messages.length).toBe(0);
+  const succ = (await post(b, "/poll-messages", { id: q2.id }, q2.token)).body.messages.map((m: any) => m.text);
+  expect(succ).toEqual(["expires-to-successor"]);
+  for (const x of [a, p, q2]) x.proc.kill(); await b.kill();
+}, 20000);
+
+test("mixed mesh: a named v2 sender reaches a v1 peer by id, and the v1 reply comes back", async () => {
+  const [v2, v1] = await meshPair(undefined, V1);
+  await Bun.sleep(400);
+  const a = await peer(v2, "sender");
+  const r = await v1peer(v1);
+  const s1 = await post(v2, "/send-message", { from_id: a.id, to_id: `${r.id}@nb`, text: "hi-v1" }, a.token);
+  expect(s1.body.ok).toBe(true);
+  let got: any[] = [];
+  for (let i = 0; i < 30 && !got.length; i++) { got = (await post(v1, "/poll-messages", { id: r.id })).body.messages; await Bun.sleep(100); }
+  expect(got.map((m) => m.text)).toEqual(["hi-v1"]);
+  const reply = await post(v1, "/send-message", { from_id: r.id, to_id: got[0].from_id, text: "reply-from-v1" });
+  expect(reply.body.ok).toBe(true);
+  let back: any[] = [];
+  for (let i = 0; i < 30 && !back.length; i++) { back = (await post(v2, "/poll-messages", { id: a.id }, a.token)).body.messages; await Bun.sleep(100); }
+  expect(back.map((m) => m.text)).toEqual(["reply-from-v1"]);
+  a.proc.kill(); r.proc.kill(); await v2.kill(); await v1.kill();
+}, 30000);
+
+test("mixed mesh: a burst of sends to a v1 sibling is delivered exactly once each (no flusher race)", async () => {
+  const [v2, v1] = await meshPair(undefined, V1);
+  await Bun.sleep(400);
+  const a = await peer(v2, "sender");
+  const r = await v1peer(v1);
+  await Promise.all(Array.from({ length: 20 }, (_, i) => post(v2, "/send-message", { from_id: a.id, to_id: `${r.id}@nb`, text: `b${i}`, client_msg_id: `b${i}` }, a.token)));
+  await Bun.sleep(1500);
+  const got = (await post(v1, "/poll-messages", { id: r.id })).body.messages.map((m: any) => m.text).sort();
+  expect(got).toEqual(Array.from({ length: 20 }, (_, i) => `b${i}`).sort());
+  a.proc.kill(); r.proc.kill(); await v2.kill(); await v1.kill();
+}, 30000);
+
+test("rollback then re-upgrade: mail v1 handed over is not handed over again by v2", async () => {
+  const b = await broker({ CLAUDE_PEERS_LEASE_MS: "100" });
+  const a = await peer(b, "sender"), w = await peer(b, "worker");
+  await post(b, "/send-message", { from_id: a.id, to_id: w.id, text: "in-flight" }, a.token);
+  await post(b, "/poll-messages", { id: w.id }, w.token);               // claimed, never acked
+  await b.kill();
+  Bun.spawnSync([process.execPath, join(ROOT, "scripts/downgrade-prep.ts"), b.db]);
+  const v1 = await broker({}, { home: b.home, script: V1 });
+  expect((await post(v1, "/poll-messages", { id: w.id })).body.messages.map((m: any) => m.text)).toEqual(["in-flight"]); // replay #1 (documented)
+  await v1.kill();
+  const v2 = await broker({ CLAUDE_PEERS_LEASE_MS: "100" }, { home: b.home });
+  const re = await post(v2, "/register", { pid: w.proc.pid, cwd: "/t", git_root: null, tty: null, summary: "", protocol: 2 }); // re-enroll (secrets cleared)
+  expect(re.status).toBe(200);
+  await Bun.sleep(300);
+  expect((await post(v2, "/poll-messages", { id: re.body.id }, re.body.token)).body.messages.length).toBe(0);
+  a.proc.kill(); w.proc.kill(); await v2.kill();
+}, 30000);
+
+test("an enrolled role can only be bound with its role secret", async () => {
+  const home = mkdtempSync(join(tmpdir(), "peers-bt-"));
+  const secret = "role-secret-123";
+  const hash = new Bun.CryptoHasher("sha256").update(secret).digest("hex");
+  writeFileSync(join(home, ".claude-peers-roles.json"), JSON.stringify({ "mira-sprint-coordinator": hash }));
+  const b = await broker({}, { home });
+  const intruder = await peer(b, "mira-sprint-coordinator");
+  expect(intruder.reg.name).toBeNull();
+  expect(intruder.reg.name_error).toContain("enrolled");
+  const owner = await peer(b, "mira-sprint-coordinator", { role_secret: secret });
+  expect(owner.reg.name).toBe("mira-sprint-coordinator");
+  intruder.proc.kill(); owner.proc.kill(); await b.kill();
+}, 20000);
+
+test("an idempotent retry of a send that already failed reports the failure", async () => {
+  const [v2, other] = await meshPair();
+  await Bun.sleep(400);
+  const a = await peer(v2, "sender");
+  const first = await post(v2, "/send-message", { from_id: a.id, to_id: "nosuchid@nb", text: "x", client_msg_id: "dead-1" }, a.token);
+  expect(first.body.ok).toBe(false);
+  const again = await post(v2, "/send-message", { from_id: a.id, to_id: "nosuchid@nb", text: "x", client_msg_id: "dead-1" }, a.token);
+  expect(again.body.ok).toBe(false);
+  a.proc.kill(); await v2.kill(); await other.kill();
+}, 30000);
+
+test("v1 upgrade: pending mail of an exited role-card holder follows its role", async () => {
+  const home = mkdtempSync(join(tmpdir(), "peers-bt-"));
+  const v1 = await broker({}, { home, script: V1 });
+  const sender = await v1peer(v1);
+  const w = sleeper();
+  const reg = await post(v1, "/register", { pid: w.pid, cwd: "/t", git_root: null, tty: null, summary: "ROLE-CARD v1 | name=reviewer | role=x" });
+  await post(v1, "/send-message", { from_id: sender.id, to_id: reg.body.id, text: "for-the-reviewer" });
+  await v1.kill();
+  w.kill(); await w.exited;                                          // the role holder exited before the upgrade
+  const v2 = await broker({}, { home });
+  const succ = await peer(v2, "reviewer");
+  expect((await post(v2, "/poll-messages", { id: succ.id }, succ.token)).body.messages.map((m: any) => m.text)).toEqual(["for-the-reviewer"]);
+  sender.proc.kill(); succ.proc.kill(); await v2.kill();
+}, 30000);
