@@ -145,7 +145,13 @@ async function reRegister(why: string) {
   await registering;
 }
 
+// Claude Code does not advertise channel support in its MCP capabilities, and only renders channel notifications when the
+// session was launched with the channel enabled (`--dangerously-load-development-channels server:claude-peers`). So push
+// is opt-in: CLAUDE_PEERS_CHANNEL=1 in that session's MCP env (or a client that advertises it). Otherwise mail is claimed
+// only by check_messages — the path the fleet uses today.
+const CHANNEL_OPT_IN = process.env.CLAUDE_PEERS_CHANNEL === "1";
 function clientHasChannel(): boolean {
+  if (CHANNEL_OPT_IN) return true;
   const caps = (mcp as unknown as { getClientCapabilities?: () => Record<string, unknown> | undefined }).getClientCapabilities?.();
   return "claude/channel" in ((caps?.experimental ?? {}) as Record<string, unknown>);
 }
@@ -181,7 +187,7 @@ function release(msgs: InMsg[]) { for (const m of msgs) inFlight.delete(keyOf(m)
 
 // --- ACK after the response write ---
 
-const pendingResponse = new Map<string | number, { batch: InMsg[]; aborted: boolean }>();
+const pendingResponse = new Map<string | number, { batch: InMsg[]; aborted: boolean; writing: boolean }>();
 function writeLine(json: string): Promise<void> {
   return new Promise((resolve, reject) => {
     try { process.stdout.write(json + "\n", (err) => (err ? reject(err) : resolve())); } catch (e) { reject(e); }
@@ -190,6 +196,7 @@ function writeLine(json: string): Promise<void> {
 class AckingTransport extends StdioServerTransport {
   async send(message: any, options?: any): Promise<void> {
     const entry = message && "id" in message ? pendingResponse.get(message.id) : undefined;
+    if (entry) entry.writing = true;
     const isPush = message?.method === "notifications/claude/channel";
     try {
       // Per-write callback for anything whose delivery we ACK: the bytes reached stdout (or the write failed).
@@ -214,7 +221,7 @@ setInterval(() => {
 // --- MCP ---
 
 const mcp = new Server(
-  { name: "claude-peers", version: "2.0.0-rc5" },
+  { name: "claude-peers", version: "2.0.0-rc6" },
   {
     capabilities: { experimental: { "claude/channel": {} }, tools: {} },
     instructions: `You are connected to the claude-peers network (Claude Code and Codex sessions on this and other fleet machines).
@@ -287,14 +294,16 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
         const { mine, dupes } = takeOwnership(polled.messages);
         extra?.signal?.addEventListener?.("abort", () => {
           const e = extra.requestId !== undefined ? pendingResponse.get(extra.requestId) : undefined;
-          if (e && e.batch === mine) e.aborted = true;        // the write path releases it instead of ACKing
+          if (e && e.batch === mine && e.writing) e.aborted = true;   // mid-write: the write path releases instead of ACKing
+          else if (e && e.batch === mine) { pendingResponse.delete(extra.requestId!); release(mine); } // the SDK won't write it
           else if (!e) release(mine);
         }, { once: true });
         if (dupes.length) void ack(dupes); // already shown in this process: confirm, never show twice
         if (!mine.length) return text("No new messages.");
         // Hand-over completes when the transport has written THIS response (see AckingTransport). Until then the batch
         // stays in flight; on cancellation or a failed write it is released and the lease brings it back.
-        if (extra?.requestId !== undefined) pendingResponse.set(extra.requestId, { batch: mine, aborted: !!extra?.signal?.aborted });
+        if (extra?.signal?.aborted) { release(mine); return text("cancelled", true); }
+        if (extra?.requestId !== undefined) pendingResponse.set(extra.requestId, { batch: mine, aborted: false, writing: false });
         else { markShown(mine); void ack(mine); }
         return text(`${mine.length} new message(s):\n\n${mine.map(fmt).join("\n\n---\n\n")}`);
       }
@@ -333,7 +342,8 @@ async function pollAndPush() {
     for (const m of mine) {
       try {
         await mcp.notification({ method: "notifications/claude/channel",
-          params: { content: m.text, meta: { from_id: m.from_id, from_summary: fromSummaries.get(m.from_id) ?? "", sent_at: m.sent_at, msg_uid: keyOf(m), attempt: m.attempt ?? 1 } } });
+          params: { content: m.text, meta: { from_id: m.from_id, from_summary: fromSummaries.get(m.from_id) ?? "", sent_at: m.sent_at,
+            msg_uid: keyOf(m), attempt: String(m.attempt ?? 1) } } });   // channel meta values must be strings
         markShown([m]);
         await ack([m]); // written to the transport: hand-over done
         log(`Pushed ${keyOf(m)} from ${m.from_id}`);

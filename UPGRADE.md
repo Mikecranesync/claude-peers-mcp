@@ -2,7 +2,7 @@
 
 Branch `candidate/reliability-v2` on `Mikecranesync/claude-peers-mcp`. Base: `ecfc92e` (what CHARLIE runs live;
 BRAVO runs byte-identical `broker.ts`/`server.ts` as *uncommitted edits* on upstream `fc26491`; ALPHA was offline).
-Version string: `2.0.0-rc5`, protocol 2. Status: **candidate — not deployed**. rc1 had an independent Codex review
+Version string: `2.0.0-rc6`, protocol 2. Status: **candidate — not deployed**. rc1 had an independent Codex review
 (0 BLOCKER / 10 HIGH / 9 MEDIUM); rc2 fixed all 19 (§3b). The second review, of rc2, found 0 BLOCKER / 8 HIGH / 12 MEDIUM;
 rc3 fixed all 8 HIGH and 10 of the 12 MEDIUM, and documented the other 2 as accepted risks (§3c). The third review, of rc3,
 found 0 BLOCKER / 7 HIGH / 9 MEDIUM / 1 LOW; rc4 fixed all 7 HIGH, the LOW and 5 MEDIUM. The fourth review, of rc4 (asked for new issues only), found 0 BLOCKER / 3 HIGH /
@@ -14,6 +14,7 @@ found 0 BLOCKER / 7 HIGH / 9 MEDIUM / 1 LOW; rc4 fixed all 7 HIGH, the LOW and 5
 | 2 | rc2 | 0 | 8 | 12 | 0 |
 | 3 | rc3 | 0 | 7 | 9 | 1 |
 | 4 | rc4 (new issues only) | 0 | 3 | 5 | 1 |
+| 5 | rc5 (new issues only) | 0 | 3 | 4 | 1 |
 
 ## 1. What we run today (inventory, 2026-11-28)
 
@@ -166,6 +167,17 @@ local idempotency, which rc1 already had.
 - M a malformed wake config could fail a committed send → validated and isolated (test ✔).
 - L test-count claims → corrected below.
 
+## 3f. rc6 — fixes for the review of rc5
+
+- H Claude Code (2.1.332) does not advertise `claude/channel` and rejects non-string channel metadata → push is **opt-in**
+  (`CLAUDE_PEERS_CHANNEL=1` for a session launched with the channel enabled), and all metadata is sent as strings (e2e test ✔).
+  Default for the fleet: mail is claimed by `check_messages`, which is how sessions read mail today (standing order + doorbell).
+- H cancellation before the SDK writes stranded a batch → released immediately; mid-write cancellations are settled by the write path.
+- H a refused v2 claimant's direct mail could move to the role holder after a restart → summary-based recovery is limited to legacy rows (test ✔).
+- M a failed `codex queue` wake is retried after the window; expiring claims wake their holder.
+- M forwarded-status lookups run in parallel with per-call bounds.
+- M tests drop inherited `CLAUDE_PEERS_*` / `CODEX_*` variables from the calling shell.
+
 ## 4. Measurements (identical harness, CHARLIE, loopback-isolated brokers, failure injection)
 
 `tests/harness/harness.py` — two meshed brokers (n1/n2) with throwaway HOME/DB, fake sessions, 15 scenarios, final
@@ -186,7 +198,7 @@ Per scenario (baseline → candidate): recipient restart 10 lost → 0; crash af
 remote recipient restart 5 lost → 0; retry 10 duplicates → 0; offline-by-name unsupported → 5/5; broker restart 0 → 0;
 3 simultaneous senders 0 → 0; 3 concurrent pollers on one mailbox 0 dupes → 0.
 
-Automated tests (`bun test tests/`): **34/34 pass** at rc5 (26 broker regression + 8 end-to-end; 29 at rc4, 25 at rc3, 18 at rc2) — 8 end-to-end (real `server.ts` processes over MCP stdio) + 10 broker
+Automated tests (`bun test tests/`): **36/36 pass** at rc6 (27 broker regression + 9 end-to-end; 34 at rc5, 29 at rc4, 25 at rc3, 18 at rc2) — 8 end-to-end (real `server.ts` processes over MCP stdio) + 10 broker
 regression tests. End-to-end coverage: — sent→acknowledged→completed;
 mail to a role survives the recipient restarting; channel push exactly once + ack; second live claimant refused;
 unknown recipient fails loudly; **old v1 server.ts still works against the new broker**.

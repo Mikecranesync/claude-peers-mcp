@@ -36,7 +36,7 @@ import { hostname } from "node:os";
 import { timingSafeEqual, randomBytes, createHash, randomUUID } from "node:crypto";
 
 const PROTOCOL = 2;
-const VERSION = "2.0.0-rc5";
+const VERSION = "2.0.0-rc6";
 const num = (k: string, d: number) => {
   const v = parseInt(process.env[k] ?? "", 10);
   return Number.isFinite(v) && v >= 0 ? v : d;
@@ -262,7 +262,7 @@ function backfillCardNames() {
   const taken = new Set((q.allPeers.all() as PeerRow[]).map((p) => p.name).filter(Boolean) as string[]);
   const deadByName = new Map<string, PeerRow[]>();
   for (const p of q.allPeers.all() as PeerRow[]) {
-    if (p.name || peerAlive(p)) continue;
+    if (p.name || peerAlive(p) || p.protocol >= 2) continue;   // v2 rows use their persisted, successfully bound name only
     const n = parseCardName(p.summary);
     if (n) deadByName.set(n, [...(deadByName.get(n) ?? []), p]);
   }
@@ -276,7 +276,7 @@ function backfillCardNames() {
       if (holder) q.adoptName.run(holder.id, name);
     })();
   }
-  const live = (q.allPeers.all() as PeerRow[]).filter((p) => peerAlive(p) && !p.name);
+  const live = (q.allPeers.all() as PeerRow[]).filter((p) => peerAlive(p) && !p.name && p.protocol < 2);
   const want = new Map<string, PeerRow[]>();
   for (const p of live) { const n = parseCardName(p.summary); if (n) want.set(n, [...(want.get(n) ?? []), p]); }
   for (const [name, holders] of want) {
@@ -309,6 +309,10 @@ function reapExpired() {
       AND to_name IS NOT (SELECT name FROM peers WHERE peers.id = messages.to_id)`, [Date.now()]);
   for (const p of q.allPeers.all() as PeerRow[]) if (p.name) q.adoptName.run(p.id, p.name);
   for (const { to_name } of back) wakeName(to_name);
+  // claims that just expired become claimable again: nudge their (still current) holder
+  const expiring = db.query(`SELECT DISTINCT p.name AS name FROM messages m JOIN peers p ON p.id = m.to_id
+    WHERE m.status = 'claimed' AND m.claim_until < ? AND m.claim_until >= ? AND p.name IS NOT NULL`).all(Date.now(), Date.now() - Math.max(STALE_MS, 30_000)) as { name: string }[];
+  for (const { name } of expiring) wakeName(name);
   const cutoff = new Date(Date.now() - TTL_MS).toISOString();
   const rows = db.query(`SELECT * FROM messages WHERE (status = 'queued' OR (status = 'claimed' AND claim_until < ?)) AND sent_at < ?`)
     .all(Date.now(), cutoff) as MsgRow[];
@@ -443,7 +447,13 @@ function wakeNameInner(name: string | null) {
     const p = Bun.spawn(args, { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
     p.exited.then(async (code) => {
       const err = code === 0 ? "" : (await new Response(p.stderr).text()).trim().split("\n").slice(-2).join(" | ").slice(0, 300);
-      if (code !== 0) lastWake.delete(name); // a failed wake must not block the next one
+      if (code !== 0) {
+        lastWake.delete(name); // a failed wake must not block the next one…
+        if (!wakeTimers.has(name)) wakeTimers.set(name, setTimeout(() => {   // …and is retried once the window passes
+          wakeTimers.delete(name);
+          if (pendingFor(name) > 0) wakeName(name);
+        }, WAKE_THROTTLE_MS));
+      }
       log(`wake ${name} via codex queue → exit ${code}${err ? `: ${err}` : ""}`);
     });
   } catch (e) { lastWake.delete(name); log(`wake ${name} failed: ${String(e)}`); }
@@ -843,21 +853,21 @@ function mayView(caller: PeerRow, uid: string): boolean {
 async function handleStatus(body: any, req: Request) {
   const caller = authPeer(body.id, body.token, req);
   if (caller.protocol < 2) throw new HttpError(403, "message status requires a protocol-2 session");
-  const out = [];
-  for (const uid of ((body.msg_ids ?? []) as string[]).slice(0, 200)) {
-    if (!mayView(caller, String(uid))) { out.push({ msg_uid: String(uid), status: "unknown" }); continue; }
-    let s = statusOf(String(uid));
+  const uids = ((body.msg_ids ?? []) as string[]).slice(0, 200).map(String);
+  const out = await Promise.all(uids.map(async (uid) => {
+    if (!mayView(caller, uid)) return { msg_uid: uid, status: "unknown" };
+    let s = statusOf(uid);
     if (s.status === "forwarded" && s.node && mesh) {
       const sib = siblings.get(s.node);
       if (sib) {
-        try {
+        try {   // parallel, each bounded: one slow sibling can't stall the whole call
           const r = await meshFetch<{ statuses: any[] }>(sib.addr, "/mesh/status", { origins: [uid] }, 1500);
-          if (r.statuses?.[0] && r.statuses[0].status !== "unknown") s = { ...r.statuses[0], msg_uid: String(uid), node: s.node };
+          if (r.statuses?.[0] && r.statuses[0].status !== "unknown") s = { ...r.statuses[0], msg_uid: uid, node: s.node };
         } catch { /* report forwarded */ }
       }
     }
-    out.push(s);
-  }
+    return s;
+  }));
   return { statuses: out };
 }
 

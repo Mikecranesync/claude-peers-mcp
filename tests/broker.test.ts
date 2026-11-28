@@ -14,7 +14,8 @@ async function broker(extra: Record<string, string> = {}, opts: { home?: string;
   const home = opts.home ?? mkdtempSync(join(tmpdir(), "peers-bt-"));
   const port = opts.port ?? nextPort++;
   const db = join(home, "p.db");
-  const env = { ...process.env, HOME: home, CLAUDE_PEERS_PORT: String(port), CLAUDE_PEERS_DB: db, CLAUDE_PEERS_MESH: "0",
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CLAUDE_PEERS_") && !k.startsWith("CODEX_")));
+  const env = { ...clean, HOME: home, CLAUDE_PEERS_PORT: String(port), CLAUDE_PEERS_DB: db, CLAUDE_PEERS_MESH: "0",
     CLAUDE_PEERS_WAKE: "0", CLAUDE_PEERS_STALE_MS: "500", CLAUDE_PEERS_NODE: opts.node ?? "testnode", ...extra } as Record<string, string>;
   let proc: ReturnType<typeof Bun.spawn>;
   const start = async () => {
@@ -426,4 +427,18 @@ test("an interrupted mailbox transfer heals on the next same-instance register",
   expect(resumed.body.id).toBe(first.body.id);
   expect((await post(b, "/poll-messages", { id: resumed.body.id }, resumed.body.token)).body.messages.map((m: any) => m.text)).toEqual(["left-behind"]);
   proc.kill(); a.proc.kill(); await b.kill();
+}, 20000);
+
+test("a v2 session whose role claim was refused keeps its direct mail across a broker restart", async () => {
+  const b = await broker();
+  const a = await peer(b, "sender"), holder = await peer(b, "reviewer");
+  const proc = sleeper();
+  const r = await post(b, "/register", { pid: proc.pid, cwd: "/t", git_root: null, tty: null, protocol: 2,
+    summary: "ROLE-CARD v1 | name=reviewer", instance_id: "x-claimant" });
+  expect(r.body.name).toBeNull();                                        // refused: reviewer is held
+  await post(b, "/send-message", { from_id: a.id, to_id: r.body.id, text: "private-to-claimant" }, a.token);
+  await b.kill(); proc.kill(); await proc.exited;
+  await b.restart();
+  expect((await post(b, "/poll-messages", { id: holder.id }, holder.token)).body.messages.length).toBe(0);
+  a.proc.kill(); holder.proc.kill(); await b.kill();
 }, 20000);

@@ -11,15 +11,16 @@ import { join } from "node:path";
 const ROOT = join(import.meta.dir, "..");
 const PORT = 17000 + Math.floor(Math.random() * 900);
 const HOME = mkdtempSync(join(tmpdir(), "peers-e2e-"));
-const env = { ...process.env, HOME, CLAUDE_PEERS_PORT: String(PORT), CLAUDE_PEERS_DB: join(HOME, "p.db"),
+const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CLAUDE_PEERS_") && !k.startsWith("CODEX_")));
+const env = { ...clean, HOME, CLAUDE_PEERS_PORT: String(PORT), CLAUDE_PEERS_DB: join(HOME, "p.db"),
   CLAUDE_PEERS_MESH: "0", CLAUDE_PEERS_WAKE: "0", CLAUDE_PEERS_LEASE_MS: "1500", CLAUDE_PEERS_STALE_MS: "1000",
   CLAUDE_PEERS_POLL_MS: "200", OPENAI_API_KEY: "" } as Record<string, string>;
 let broker: ReturnType<typeof Bun.spawn>;
 
 type Sess = { c: Client; t: StdioClientTransport; pushes: any[] };
-async function session(name: string | null, opts: { channel?: boolean; script?: string } = {}): Promise<Sess> {
+async function session(name: string | null, opts: { channel?: boolean; script?: string; optIn?: boolean } = {}): Promise<Sess> {
   const t = new StdioClientTransport({ command: process.execPath, args: [opts.script ?? join(ROOT, "server.ts")],
-    env: { ...env, ...(name ? { CLAUDE_PEERS_NAME: name } : {}) }, stderr: "ignore" });
+    env: { ...env, ...(name ? { CLAUDE_PEERS_NAME: name } : {}), ...(opts.optIn ? { CLAUDE_PEERS_CHANNEL: "1" } : {}) }, stderr: "ignore" });
   const c = new Client({ name: "e2e", version: "1" }, { capabilities: opts.channel ? { experimental: { "claude/channel": {} } } : {} });
   const pushes: any[] = [];
   c.fallbackNotificationHandler = async (n: any) => { if (n.method === "notifications/claude/channel") pushes.push(n.params); };
@@ -152,4 +153,13 @@ test("new server.ts against an OLD (v1) broker, no channel: every message in a b
   const got = await call(r, "check_messages");
   for (const m of ["one", "two", "three"]) expect(got).toContain(m);
   await c.close(); old.kill();
+}, 20000);
+
+test("channel push opted in by env (Claude Code doesn't advertise the capability): pushed once, string metadata", async () => {
+  const a = await session("sender8"), r = await session("worker8", { optIn: true });   // client advertises nothing
+  await call(a, "send_message", { to_id: "name:worker8", message: "opt-in push" });
+  for (let i = 0; i < 40 && r.pushes.length === 0; i++) await Bun.sleep(100);
+  expect(r.pushes.map((p) => p.content)).toEqual(["opt-in push"]);
+  expect(Object.values(r.pushes[0].meta).every((v) => typeof v === "string")).toBe(true);
+  await a.c.close(); await r.c.close();
 }, 20000);
