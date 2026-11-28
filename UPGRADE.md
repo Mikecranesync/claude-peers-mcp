@@ -1,0 +1,145 @@
+# claude-peers protocol 2 — reliability upgrade candidate
+
+Branch `candidate/reliability-v2` on `Mikecranesync/claude-peers-mcp`. Base: `ecfc92e` (what CHARLIE runs live;
+BRAVO runs byte-identical `broker.ts`/`server.ts` as *uncommitted edits* on upstream `fc26491`; ALPHA was offline).
+Version string: `2.0.0-rc1`, protocol 2. Status: **candidate — not deployed**.
+
+## 1. What we run today (inventory, 2026-11-28)
+
+| | CHARLIE | BRAVO | ALPHA |
+|---|---|---|---|
+| Claude Code | 2.1.332 | 2.1.332 | unreachable |
+| Codex CLI | 0.171.0-alpha.13.2 (+ Desktop app-server, managed daemon `app-server --remote-control --listen unix://`) | 0.167.0 | — |
+| claude-peers broker | `~/claude-peers-mcp` @ `ecfc92e`, launchd `com.factorylm.claude-peers-broker`, bun 1.4.0, binds 127.0.0.1 + 100.70.49.126:7899 | same code, uncommitted on `fc26491`, launchd same label, bind 100.86.236.11:7899 | listed as a sibling, unreachable |
+| peer-hub | `~/.claude/peer-roster/peer-hub.py` (launchd `com.factorylm.peer-hub`, id `dq07ojsp`) | — | — |
+| doorbell | launchd `com.factorylm.mira-doorbell` (600 s, only while `AWAY`), Desktop task `mira-coordination-doorbell` | none | — |
+| MCP config | `~/.claude.json` + `~/.codex/config.toml` → `bun ~/claude-peers-mcp/server.ts`, port 7899 | same | — |
+
+Upstream: `louislva/claude-peers-mcp` main is still `640183f` (Apr 2026) — **we are not behind upstream main**; our 4
+commits (mesh, local bind, channel-less buffer) are ahead of it. The useful upstream work lives in **unmerged PRs**
+(#82 *don't destroy undelivered messages when a peer restarts*, #69/#60/#25/#15 ack-based delivery, #41 auto
+re-register, #58 orphan server exit, #34 SIGPIPE) and in the `hinescreative` fork (leases, claim fingerprints,
+batched acks, redelivery dedupe, wake edge, Codex server). Neither is drop-in: hinescreative is a single central
+broker (no local-first mesh, different identity model, 1,346-line broker). **This candidate ports the ideas, not the
+code**, onto our mesh fork, keeping our mesh, bind and buffer fixes.
+
+## 2. Defects found (proven, not inferred)
+
+1. **Mail deleted when a recipient restarts.** `cleanStalePeers` runs `DELETE FROM messages WHERE to_id = ? AND delivered = 0`
+   for every dead session. Any message sent to a session that restarts before reading it is gone, with `ok:true` to the sender.
+2. **At-most-once reads.** `/poll-messages` marks rows delivered when it returns them. A server that crashes (or a client
+   without channel support) between poll and hand-over loses the message.
+3. **Own-node-qualified ids loop forever.** On BRAVO, 5 messages to `c3lv6a0e@bravo` sent *from* BRAVO sat in the outbox
+   with ~2,500 retries each since 2026-11-27 14:24 (`node bravo not currently reachable`): the broker treats its own node as
+   remote. This is the "reviewer is unreachable" incident of 2026-11-27. CHARLIE's outbox has 1 row to ALPHA at 196,171 attempts
+   (no backoff, no expiry).
+4. **No idempotency.** A retried send is delivered and executed twice.
+5. **No local auth.** Any local process can poll another session's mailbox or send as it.
+6. **Ids die with the process.** Every restart is a new id; mail to the old id is lost (the coordinator hit this 2026-11-28 01:33Z).
+7. **Codex has no wake path** (MCP servers can't push into a Codex thread); idle Codex workers only see mail when nudged.
+8. **Orphan MCP servers** (e.g. 19-day-old `server.ts` processes) never exit when their parent goes away.
+
+## 3. What changed
+
+Broker (`broker.ts`, protocol 2):
+- **Durable mail.** A message is never deleted because its recipient died or unregistered. It is re-addressed to the
+  recipient's stable **name** and waits for the next session holding that name. Mail for an unnamed dead session, or
+  for a name nobody claims within the TTL (7 days), is **dead-lettered with a reason** (`/health`, `/message-status`). Nothing is silent.
+- **Leased at-least-once delivery** (protocol-2 clients): poll **claims** with a lease (60 s); `/ack` confirms; unacked
+  mail is redelivered; after 25 attempts it is dead-lettered. Every message has a global `msg_uid`; sends carry `client_msg_id`
+  (idempotent retries, deduped per sender name).
+- **States:** SENT → DELIVERED (claimed) → ACKNOWLEDGED → COMPLETED, or QUEUED_REMOTE / FORWARDED / DEAD (+reason).
+  `/message-status` follows a forwarded message to the far node (`/mesh/status`).
+- **Names.** `name:<slug>` or `name:<slug>@<node>`. Bound at `/register` (`name`) or from the role card already used by
+  the fleet (`ROLE-CARD v1 | name=<slug> | …` in `set_summary`). A live holder keeps its name; a second claimant gets a
+  `name_error` (409), so two sessions can't both take one role.
+- **Per-peer tokens** for protocol-2 peers: mailbox reads, acks, completion and sending-as require the token issued at
+  register. Protocol-1 (old `server.ts`) peers keep working unchanged; set `CLAUDE_PEERS_REQUIRE_TOKEN=1` once every
+  session runs the new server.
+- **Outbox:** exponential backoff (5 s → 10 min), immediate retry when a sibling comes back, idempotent mesh delivery
+  (`origin` uid), TTL dead-letter. Own-node-qualified ids resolve locally.
+- **Wake hook:** new mail for a name listed in `~/.claude-peers-wake.json` runs
+  `codex queue --thread <uuid> --message "<fixed text>" [--resume]` — native Codex CLI (`codex queue`, v0.149+). The text is
+  fixed and **content-free** (no message content enters the Codex turn), throttled per name (60 s), argv-only spawn (no shell).
+- Schema migration is **additive** (new columns/tables only); v1 rows are kept (`delivered=1` → acknowledged).
+
+Server (`server.ts`, protocol 2 client):
+- registers protocol 2 with `CLAUDE_PEERS_NAME` (optional); claims a name from the role card;
+- acks **after** hand-over (channel push to a channel-capable client, or `check_messages`), dedupes by `msg_uid`;
+- idempotent send retries; re-registers (same name) if the broker forgot it; exits when its parent exits;
+- new tools `message_status`, `complete_message`; `send_message` returns a `msg_uid`.
+- `server.v1.legacy.ts` is the unchanged old server, kept for the compatibility test.
+
+## 4. Measurements (identical harness, CHARLIE, loopback-isolated brokers, failure injection)
+
+`tests/harness/harness.py` — two meshed brokers (n1/n2) with throwaway HOME/DB, fake sessions, 15 scenarios, final
+35 s sweep so late delivery isn't counted as loss.
+
+| | baseline `ecfc92e` | candidate `2.0.0-rc1` |
+|---|---|---|
+| synthetic messages | 173 | 183 (+3 scenarios that only exist in protocol 2) |
+| accepted by broker | 170 | 180 |
+| **silent losses** | **30 (17.6 %)** | **0** |
+| **duplicate executions** | **10** | **0** (10 redeliveries suppressed by the client in the lost-ack scenario) |
+| explicit rejections (unknown recipient) | 3 | 3 |
+| partition (far node down then back) p50 | 24.6 s | 1.4 s |
+| cross-node normal p50 | delivered only after next 30 s sibling refresh | 0.32 s |
+| security checks | 4/7 pass (mailbox readable and sender spoofable without auth) | 11/11 pass |
+
+Per scenario (baseline → candidate): recipient restart 10 lost → 0; crash after poll 10 lost → 0; own-node id 5 stuck → 0;
+remote recipient restart 5 lost → 0; retry 10 duplicates → 0; offline-by-name unsupported → 5/5; broker restart 0 → 0;
+3 simultaneous senders 0 → 0; 3 concurrent pollers on one mailbox 0 dupes → 0.
+
+End-to-end (`bun test tests/`, real `server.ts` processes over MCP stdio): **6/6 pass** — sent→acknowledged→completed;
+mail to a role survives the recipient restarting; channel push exactly once + ack; second live claimant refused;
+unknown recipient fails loudly; **old v1 server.ts still works against the new broker**.
+
+Codex wake (`tests/harness/codex_wake.py`, throwaway Codex thread, never a live worker): 3/3 trials woke the idle thread;
+broker hook fired 0.26–1.0 s after send; Codex turn started 0.26–3.1 s; reply 1.5–4.6 s; the thread called
+`check_messages` each time. `codex queue` talks to the local app-server daemon over a unix socket — no GitHub API use
+(the account-wide counter moved by 7 during the 70 s window from other running workers).
+
+## 5. Compatibility
+
+- Old `server.ts` processes (every running Claude/Codex session until it restarts) work against the new broker with the
+  old semantics (at-most-once, no token) — tested. They also gain durable mail (no deletion on restart).
+- New `server.ts` against an **old** broker: registers, gets no token, logs a warning, and runs without acks — it degrades
+  to v1 behaviour rather than failing. (Upgrade brokers first anyway.)
+- Mixed mesh (one node v2, one v1): `/mesh/deliver` payload is a superset; v1 siblings ignore `origin`/`to_name`
+  (name-addressed mail to a v1 node fails loudly with "not found"). Upgrade all nodes in one window.
+- DB: additive migration; a v1 broker can still open a v2 DB (it ignores new columns), which is what makes rollback safe.
+- peer-hub, `coord.py`, doorbell: unchanged API paths; `coord.py` keeps working as a protocol-1 client. (Moving `coord.py`
+  to protocol 2 is a follow-up: it would gain acks + status.)
+
+## 6. Rollout (needs Mike's yes — it restarts a live service)
+
+Per node, CHARLIE then BRAVO (ALPHA when back), in a quiet minute:
+1. `cp ~/.claude-peers.db ~/.claude-peers.db.bak-$(date +%Y%m%d%H%M)` (stop nothing yet).
+2. `cd ~/claude-peers-mcp && git fetch fork && git checkout <pinned sha>` (BRAVO first: `git stash` the uncommitted edits — they equal `ecfc92e`).
+3. `launchctl kickstart -k gui/$UID/com.factorylm.claude-peers-broker` (broker restart; ~1 s; sessions retry).
+4. Verify: `curl -s 127.0.0.1:7899/health` shows `"protocol":2`; `/health` on the sibling shows the other node; the stuck
+   BRAVO outbox drains (its 5 rows resolve locally on first flush).
+5. New sessions pick up the new `server.ts` automatically (same path); existing sessions keep the old one until they restart.
+6. Optional, after a day with zero dead letters: add `~/.claude-peers-wake.json` names for Codex workers (thread uuids from
+   the coordinator's board), then `CLAUDE_PEERS_REQUIRE_TOKEN=1` once `list-peers` shows no `legacy:true` sessions.
+
+## 7. Rollback
+
+`git checkout ecfc92e` (CHARLIE) / `git checkout fc26491 && git stash pop` (BRAVO), then the same `kickstart -k`.
+The v1 broker opens the v2 DB unchanged. Undelivered v2 mail stays readable (`delivered=0`, `to_id` set) except mail
+waiting for a name (`to_id=''`), which a v1 broker can't route — check `/health` `waiting_for_name` is 0 before rolling
+back, or restore the DB backup from step 1.
+
+## 8. Limitations / not done
+
+- **Claude idle wake:** sessions launched with channel support get an immediate push. Idle sessions *without* it still need
+  the native Claude Code `ListAgents`/`SendMessage` doorbell (unchanged). Claude Code exports `CLAUDE_CODE_MESSAGING_SOCKET`
+  to MCP servers, but its wire protocol is undocumented, so the candidate does not use it.
+- **Codex Desktop-owned threads:** `codex queue` was measured on a thread run by the local app-server daemon. Whether a
+  thread that is *open in the Codex Desktop app* picks up a queued message without `--resume` (and whether `--resume` would
+  run it a second time in the daemon) was **not tested** — it needs one supervised test on a real worker before wake
+  entries are added for Desktop threads.
+- Codex sessions don't expose their thread id to MCP servers, so wake targets are a config file the coordinator keeps.
+- `COMPLETED` is set only when the receiving agent calls `complete_message`; agents must be told to (rule update).
+- ALPHA was offline: not inventoried, not tested.
+- Cross-machine tests used two brokers on one host over loopback (the mesh code path is the same as over Tailscale).
