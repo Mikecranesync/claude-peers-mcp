@@ -256,10 +256,14 @@ test("rollback then re-upgrade: mail v1 handed over is not handed over again by 
   expect((await post(v1, "/poll-messages", { id: w.id })).body.messages.map((m: any) => m.text)).toEqual(["in-flight"]); // replay #1 (documented)
   await v1.kill();
   const v2 = await broker({ CLAUDE_PEERS_LEASE_MS: "100" }, { home: b.home });
-  const re = await post(v2, "/register", { pid: w.proc.pid, cwd: "/t", git_root: null, tty: null, summary: "", protocol: 2 }); // re-enroll (secrets cleared)
-  expect(re.status).toBe(200);
+  // the still-running session's ORIGINAL token works again (secrets were parked, not destroyed)…
   await Bun.sleep(300);
-  expect((await post(v2, "/poll-messages", { id: re.body.id }, re.body.token)).body.messages.length).toBe(0);
+  const after = await post(v2, "/poll-messages", { id: w.id }, w.token);
+  expect(after.status).toBe(200);
+  expect(after.body.messages.length).toBe(0);
+  // …and a stranger can't take over that session by re-registering its pid number
+  const hijack = await post(v2, "/register", { pid: w.proc.pid, cwd: "/t", git_root: null, tty: null, summary: "", protocol: 2, name: "worker" });
+  expect(hijack.status).toBe(409);
   a.proc.kill(); w.proc.kill(); await v2.kill();
 }, 30000);
 
@@ -302,3 +306,60 @@ test("v1 upgrade: pending mail of an exited role-card holder follows its role", 
   expect((await post(v2, "/poll-messages", { id: succ.id }, succ.token)).body.messages.map((m: any) => m.text)).toEqual(["for-the-reviewer"]);
   sender.proc.kill(); succ.proc.kill(); await v2.kill();
 }, 30000);
+
+
+test("rollback prep refuses while the outbox still holds undelivered mail", async () => {
+  const [v2, other] = await meshPair();
+  await Bun.sleep(400);
+  const a = await peer(v2, "sender");
+  await other.kill();                                            // sibling down → mail stays in the outbox
+  await post(v2, "/send-message", { from_id: a.id, to_id: "name:somebody@nb", text: "queued-remote" }, a.token);
+  await v2.kill();
+  const prep = Bun.spawnSync([process.execPath, join(ROOT, "scripts/downgrade-prep.ts"), v2.db]);
+  expect(prep.exitCode).toBe(1);
+  expect(new TextDecoder().decode(prep.stdout)).toContain("outbox not drained");
+  a.proc.kill();
+}, 30000);
+
+test("v1 upgrade: an exited role-card holder's mail reaches a successor that is ALREADY running", async () => {
+  const home = mkdtempSync(join(tmpdir(), "peers-bt-"));
+  const v1 = await broker({}, { home, script: V1 });
+  const sender = await v1peer(v1);
+  const old = sleeper();
+  const r1 = await post(v1, "/register", { pid: old.pid, cwd: "/t", git_root: null, tty: null, summary: "ROLE-CARD v1 | name=reviewer" });
+  await post(v1, "/send-message", { from_id: sender.id, to_id: r1.body.id, text: "to-old-reviewer" });
+  const succ = sleeper();
+  await post(v1, "/register", { pid: succ.pid, cwd: "/t", git_root: null, tty: null, summary: "ROLE-CARD v1 | name=reviewer" });
+  await v1.kill();
+  old.kill(); await old.exited;
+  const v2 = await broker({}, { home });
+  const peers = (await post(v2, "/list-peers", { scope: "machine", cwd: "/", git_root: null })).body as any[];
+  const live = peers.find((p) => p.pid === succ.pid);
+  expect(live.name).toBe("reviewer");
+  expect((await post(v2, "/poll-messages", { id: live.id })).body.messages.map((m: any) => m.text)).toEqual(["to-old-reviewer"]);
+  sender.proc.kill(); succ.kill(); await v2.kill();
+}, 30000);
+
+test("an unnamed session retired during a heartbeat outage gets its mailbox back on re-register", async () => {
+  const b = await broker({ CLAUDE_PEERS_HEARTBEAT_STALE_MS: "600" });
+  const a = await peer(b, "sender");
+  const proc = sleeper();
+  const body = { pid: proc.pid, cwd: "/t", git_root: null, tty: null, summary: "", protocol: 2, instance_id: "inst-hb" };
+  const first = await post(b, "/register", body);
+  await post(b, "/send-message", { from_id: a.id, to_id: first.body.id, text: "during-outage" }, a.token);
+  for (let i = 0; i < 6; i++) { await post(b, "/heartbeat", { id: a.id }, a.token); await Bun.sleep(250); } // only the sender heartbeats
+  const again = await post(b, "/register", body);
+  expect(again.status).toBe(200);
+  expect((await post(b, "/poll-messages", { id: again.body.id }, again.body.token)).body.messages.map((m: any) => m.text)).toEqual(["during-outage"]);
+  proc.kill(); a.proc.kill(); await b.kill();
+}, 20000);
+
+test("an unreadable role enrollment file fails closed", async () => {
+  const home = mkdtempSync(join(tmpdir(), "peers-bt-"));
+  writeFileSync(join(home, ".claude-peers-roles.json"), "{ this is not json");
+  const b = await broker({}, { home });
+  const p = await peer(b, "mira-sprint-coordinator");
+  expect(p.reg.name).toBeNull();
+  expect(p.reg.name_error).toContain("unreadable");
+  p.proc.kill(); await b.kill();
+}, 20000);

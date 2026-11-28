@@ -154,8 +154,8 @@ async function ack(msgs: InMsg[]) {
   const uids = msgs.map((m) => m.msg_uid).filter((u): u is string => !!u);
   if (!uids.length || !myToken) { for (const m of msgs) if (seen.has(keyOf(m))) seen.set(keyOf(m), true); return; } // v1: delivered at poll
   try {
-    await brokerFetch("/ack", { id: myId, msg_ids: uids }, { retries: 2 });
-    for (const m of msgs) if (seen.has(keyOf(m))) seen.set(keyOf(m), true);
+    const r = await brokerFetch<{ acked?: number }>("/ack", { id: myId, msg_ids: uids }, { retries: 2 });
+    if ((r.acked ?? 0) >= uids.length) for (const m of msgs) if (seen.has(keyOf(m))) seen.set(keyOf(m), true);
   } catch (e) { log(`ack failed (lease will expire; redelivery is suppressed in this process): ${String(e)}`); }
 }
 function evictSeen() {
@@ -182,12 +182,18 @@ function release(msgs: InMsg[]) { for (const m of msgs) inFlight.delete(keyOf(m)
 // --- ACK after the response write ---
 
 const pendingResponse = new Map<string | number, InMsg[]>();
+function writeLine(json: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    try { process.stdout.write(json + "\n", (err) => (err ? reject(err) : resolve())); } catch (e) { reject(e); }
+  });
+}
 class AckingTransport extends StdioServerTransport {
   async send(message: any, options?: any): Promise<void> {
     const batch = message && "id" in message ? pendingResponse.get(message.id) : undefined;
     if (batch) pendingResponse.delete(message.id);
     try {
-      await super.send(message, options);
+      if (batch) await writeLine(JSON.stringify(message)); // per-write callback: the bytes reached stdout
+      else await super.send(message, options);
     } catch (e) {
       if (batch) release(batch);
       throw e;
@@ -206,7 +212,7 @@ setInterval(() => {
 // --- MCP ---
 
 const mcp = new Server(
-  { name: "claude-peers", version: "2.0.0-rc3" },
+  { name: "claude-peers", version: "2.0.0-rc4" },
   {
     capabilities: { experimental: { "claude/channel": {} }, tools: {} },
     instructions: `You are connected to the claude-peers network (Claude Code and Codex sessions on this and other fleet machines).
@@ -273,8 +279,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
         return text(`Summary updated.${r.name ? ` Stable name: name:${r.name}` : ""}${r.name_error ? ` (name not claimed: ${r.name_error})` : ""}`);
       }
       case "check_messages": {
+        if (extra?.signal?.aborted) return text("cancelled", true);       // don't claim for a cancelled request
         const polled = await brokerFetch<{ messages: InMsg[] }>("/poll-messages", { id: myId });
+        if (extra?.signal?.aborted) return text("cancelled", true);       // claimed but not ours: the lease returns it
         const { mine, dupes } = takeOwnership(polled.messages);
+        extra?.signal?.addEventListener?.("abort", () => {
+          if (extra.requestId !== undefined && pendingResponse.get(extra.requestId) === mine) { pendingResponse.delete(extra.requestId); release(mine); }
+        }, { once: true });
         if (dupes.length) void ack(dupes); // already shown in this process: confirm, never show twice
         if (!mine.length) return text("No new messages.");
         // Hand-over completes when the transport has written THIS response (see AckingTransport). Until then the batch

@@ -24,10 +24,21 @@ const cols = (t: string) => (db.query(`PRAGMA table_info(${t})`).all() as { name
 if (!cols("messages").includes("status")) { console.log(JSON.stringify({ ok: true, note: "already a v1 database" })); process.exit(0); }
 
 const report = db.transaction(() => {
+  const outboxCount = (db.query(`SELECT COUNT(*) AS n FROM outbox`).get() as { n: number }).n;
+  if (outboxCount > 0 && !process.argv.includes("--force-undrained-outbox")) {
+    return { ok: false, refused: "outbox not drained", outbox_rows: db.query(`SELECT to_node, to_id, to_name, attempts, sent_at FROM outbox`).all(),
+      hint: "let v2 deliver or dead-letter these first (or re-run with --force-undrained-outbox: v1 will retry them without names, origin or backoff)" };
+  }
   const finalized = db.run(`UPDATE messages SET delivered = 1 WHERE status IN ('acked','completed','dead') AND delivered = 0`).changes;
   const peerCols = cols("peers");
-  const tokens = peerCols.includes("token_hash")
-    ? db.run(`UPDATE peers SET token_hash = NULL${peerCols.includes("instance_hash") ? ", instance_hash = NULL" : ""}`).changes : 0;
+  let tokens = 0;
+  if (peerCols.includes("token_hash")) {
+    // Park secrets where v1's SELECT * FROM peers can't see them; a v2 re-upgrade restores them.
+    db.run(`CREATE TABLE IF NOT EXISTS peer_secrets_backup (peer_id TEXT PRIMARY KEY, token_hash TEXT, instance_hash TEXT)`);
+    db.run(`INSERT OR REPLACE INTO peer_secrets_backup (peer_id, token_hash, instance_hash)
+      SELECT id, token_hash, ${peerCols.includes("instance_hash") ? "instance_hash" : "NULL"} FROM peers WHERE token_hash IS NOT NULL`);
+    tokens = db.run(`UPDATE peers SET token_hash = NULL${peerCols.includes("instance_hash") ? ", instance_hash = NULL" : ""}`).changes;
+  }
   const inFlight = db.query(`SELECT msg_uid, to_id, sent_at FROM messages WHERE status = 'claimed'`).all();
   const waitingForName = db.query(`SELECT msg_uid, to_name, from_id, sent_at FROM messages WHERE status IN ('queued','claimed') AND to_id = ''`).all();
   const outbox = db.query(`SELECT to_node, to_id, attempts, sent_at FROM outbox`).all();
@@ -35,3 +46,4 @@ const report = db.transaction(() => {
     in_flight_will_redeliver: inFlight.length, waiting_for_name_unroutable_in_v1: waitingForName, outbox_rows: outbox };
 })();
 console.log(JSON.stringify(report, null, 1));
+if (!(report as any).ok) process.exit(1);

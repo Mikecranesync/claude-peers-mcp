@@ -2,9 +2,10 @@
 
 Branch `candidate/reliability-v2` on `Mikecranesync/claude-peers-mcp`. Base: `ecfc92e` (what CHARLIE runs live;
 BRAVO runs byte-identical `broker.ts`/`server.ts` as *uncommitted edits* on upstream `fc26491`; ALPHA was offline).
-Version string: `2.0.0-rc3`, protocol 2. Status: **candidate — not deployed**. rc1 had an independent Codex review
+Version string: `2.0.0-rc4`, protocol 2. Status: **candidate — not deployed**. rc1 had an independent Codex review
 (0 BLOCKER / 10 HIGH / 9 MEDIUM); rc2 fixed all 19 (§3b). The second review, of rc2, found 0 BLOCKER / 8 HIGH / 12 MEDIUM;
-rc3 fixes all 8 HIGH and 10 of the 12 MEDIUM, and documents the other 2 as accepted risks (§3c).
+rc3 fixed all 8 HIGH and 10 of the 12 MEDIUM, and documented the other 2 as accepted risks (§3c). The third review, of rc3,
+found 0 BLOCKER / 7 HIGH / 9 MEDIUM / 1 LOW; rc4 fixes all 7 HIGH, the LOW and 5 MEDIUM, and lists what remains (§3d, §8).
 
 ## 1. What we run today (inventory, 2026-11-28)
 
@@ -127,6 +128,24 @@ local idempotency, which rc1 already had.
 2. *Local trust boundary.* Tokens protect against mistakes and other tools, not against a hostile process running as the same OS
    user, which can read `~/.claude-peers.db` directly. Roles that matter (the coordinator) can be enrolled with a role secret.
 
+## 3d. rc4 — fixes for the independent review of rc3
+
+| rc3 finding | rc4 fix | test |
+|---|---|---|
+| H ACK before the stdout write completed | check_messages responses are written with the per-write callback; ACK only after it fires | — (construction) |
+| H cancelled check_messages suppressed mail for the rest of the session | check cancellation before and after the poll; release on abort | — (construction) |
+| H v1 sibling could get a row twice (stale row after the delivery guard) | re-read the row after taking the guard; forward + delete committed together | burst-to-v1 test |
+| H exited v1 role-card holder's mail stranded when the successor was already running | that mail is re-addressed to the role and adopted by the live holder | "successor that is ALREADY running" ✔ |
+| H re-upgrade let a stranger take over a live session by pid | secrets are parked in `peer_secrets_backup` (invisible to v1) and restored, so the "cleared credentials" path is gone | "rollback then re-upgrade" (hijack → 409) ✔ |
+| H rollback with an undrained outbox could replay or strand mail | downgrade-prep refuses while the outbox has rows (unless `--force-undrained-outbox`) | "refuses while the outbox…" ✔ |
+| H stalled hand-over past the lease after a role change | **accepted, documented**: lease is 60 s and a hand-over takes milliseconds; receivers must treat a repeated `msg_uid` as already seen | — |
+| L sibling peer lists passed through every field | only public fields are kept | — |
+| M zero-ACK batch became evictable | only confirmed ACKs are evictable | — |
+| M unnamed session lost its mailbox after a heartbeat outage | the same process instance gets its mailbox back | "heartbeat outage" ✔ |
+| M name address to a v1 sibling queued for 7 days | sent as `name:x` to v1 (rejected loudly); 400s carry `bad_request` | — |
+| M a successor woke before old-role mail became claimable | the sweep wakes the role when it returns mail | — |
+| M unreadable enrollment file dropped protection | fails closed (503 on bind) | "unreadable role enrollment file" ✔ |
+
 ## 4. Measurements (identical harness, CHARLIE, loopback-isolated brokers, failure injection)
 
 `tests/harness/harness.py` — two meshed brokers (n1/n2) with throwaway HOME/DB, fake sessions, 15 scenarios, final
@@ -147,7 +166,7 @@ Per scenario (baseline → candidate): recipient restart 10 lost → 0; crash af
 remote recipient restart 5 lost → 0; retry 10 duplicates → 0; offline-by-name unsupported → 5/5; broker restart 0 → 0;
 3 simultaneous senders 0 → 0; 3 concurrent pollers on one mailbox 0 dupes → 0.
 
-Automated tests (`bun test tests/`): **25/25 pass** at rc3 (18 at rc2) — 8 end-to-end (real `server.ts` processes over MCP stdio) + 10 broker
+Automated tests (`bun test tests/`): **29/29 pass** at rc4 (25 at rc3, 18 at rc2) — 8 end-to-end (real `server.ts` processes over MCP stdio) + 10 broker
 regression tests. End-to-end coverage: — sent→acknowledged→completed;
 mail to a role survives the recipient restarting; channel push exactly once + ack; second live claimant refused;
 unknown recipient fails loudly; **old v1 server.ts still works against the new broker**.
@@ -200,6 +219,15 @@ waiting for a name (`to_id=''`), which a v1 broker can't route — check `/healt
 back, or restore the DB backup from step 1.
 
 ## 8. Limitations / not done
+
+**Residual risks after three independent review rounds (rc4):**
+- Stalled hand-over past a 60 s lease, after a role change, can let two sessions see one message (labelled as a redelivery; receivers
+  must be idempotent by `msg_uid`).
+- Two broker processes on one DB are prevented only by operations (one launchd job, one port), not by a DB lock.
+- A slow sibling can delay outbox mail to other siblings (the flush is sequential); backoff resets on recovery at the 30 s refresh.
+- PID start-time is not checked (legacy sessions during the compatibility window).
+- Same-OS-user processes are inside the trust boundary (they can read the DB file); enroll important roles.
+- The MCP cancellation and stdout-write paths are fixed by construction, but have no fault-injection test.
 
 What the numbers do and don't cover: the harness drives the broker HTTP API with fake sessions (a sleep process plus a Python
 client with its own dedupe). The e2e tests drive the real `server.ts`. Neither crashes a real Claude Code or Codex process mid

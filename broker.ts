@@ -36,7 +36,7 @@ import { hostname } from "node:os";
 import { timingSafeEqual, randomBytes, createHash, randomUUID } from "node:crypto";
 
 const PROTOCOL = 2;
-const VERSION = "2.0.0-rc3";
+const VERSION = "2.0.0-rc4";
 const num = (k: string, d: number) => {
   const v = parseInt(process.env[k] ?? "", 10);
   return Number.isFinite(v) && v >= 0 ? v : d;
@@ -149,6 +149,14 @@ db.run(`CREATE TABLE IF NOT EXISTS forwarded (
 addColumn("forwarded", "from_id", "TEXT");
 db.run(`CREATE TABLE IF NOT EXISTS dead_letters (
   msg_uid TEXT PRIMARY KEY, from_id TEXT, to_id TEXT, to_node TEXT, text TEXT, reason TEXT NOT NULL, dead_at TEXT NOT NULL)`);
+db.run(`CREATE TABLE IF NOT EXISTS peer_secrets_backup (peer_id TEXT PRIMARY KEY, token_hash TEXT, instance_hash TEXT)`);
+// Re-upgrade after downgrade-prep: restore the secrets it parked, for peers that still exist.
+db.run(`UPDATE peers SET token_hash = (SELECT token_hash FROM peer_secrets_backup b WHERE b.peer_id = peers.id),
+  instance_hash = (SELECT instance_hash FROM peer_secrets_backup b WHERE b.peer_id = peers.id)
+  WHERE token_hash IS NULL AND id IN (SELECT peer_id FROM peer_secrets_backup)`);
+db.run(`DELETE FROM peer_secrets_backup`);
+// M3: an unnamed session retired after a heartbeat outage gets its mailbox back when the same process re-registers.
+db.run(`CREATE TABLE IF NOT EXISTS retired_instances (instance_hash TEXT NOT NULL, peer_id TEXT NOT NULL, retired_at TEXT NOT NULL)`);
 db.run(`CREATE TABLE IF NOT EXISTS sender_dedupe (
   sender_key TEXT NOT NULL, client_msg_id TEXT NOT NULL, msg_uid TEXT NOT NULL, created_at TEXT NOT NULL,
   PRIMARY KEY (sender_key, client_msg_id))`);
@@ -232,6 +240,7 @@ function retirePeer(p: PeerRow, why: string) {
       if (successor) { q.adoptName.run(successor.id, p.name); wake = p.name; }
     } else {
       q.orphanUnnamed.run(p.id);
+      if (p.instance_hash) db.run(`INSERT INTO retired_instances (instance_hash, peer_id, retired_at) VALUES (?, ?, ?)`, [p.instance_hash, p.id, nowIso()]);
     }
   })();
   if (wake) wakeName(wake);
@@ -259,8 +268,13 @@ function backfillCardNames() {
   }
   for (const [name, holders] of deadByName) {
     if (holders.length !== 1) continue;
-    const liveClaimant = (q.allPeers.all() as PeerRow[]).some((p) => peerAlive(p) && parseCardName(p.summary) === name);
-    if (!liveClaimant) { q.setName.run(name, holders[0].id); taken.add(name); }
+    // Point the exited holder's pending mail at its role, whoever holds the role now (adoption follows).
+    db.transaction(() => {
+      db.run(`UPDATE messages SET to_name = ?, to_id = '', claim_until = NULL, status = CASE WHEN status = 'claimed' THEN 'queued' ELSE status END
+        WHERE to_id = ? AND status IN ('queued','claimed')`, [name, holders[0].id]);
+      const holder = q.peerByName.get(name) as PeerRow | null;
+      if (holder) q.adoptName.run(holder.id, name);
+    })();
   }
   const live = (q.allPeers.all() as PeerRow[]).filter((p) => peerAlive(p) && !p.name);
   const want = new Map<string, PeerRow[]>();
@@ -288,10 +302,13 @@ function cleanStalePeers() {
 function reapExpired() {
   // A holder that changed role keeps its in-flight claims until it ACKs (shown once) or the lease runs out;
   // then the mail goes back to the role it was addressed to.
+  const back = db.query(`SELECT DISTINCT to_name FROM messages WHERE status = 'claimed' AND claim_until < ? AND to_name IS NOT NULL
+      AND to_name IS NOT (SELECT name FROM peers WHERE peers.id = messages.to_id)`).all(Date.now()) as { to_name: string }[];
   db.run(`UPDATE messages SET to_id = '', claim_until = NULL, status = 'queued'
     WHERE status = 'claimed' AND claim_until < ? AND to_name IS NOT NULL
       AND to_name IS NOT (SELECT name FROM peers WHERE peers.id = messages.to_id)`, [Date.now()]);
   for (const p of q.allPeers.all() as PeerRow[]) if (p.name) q.adoptName.run(p.id, p.name);
+  for (const { to_name } of back) wakeName(to_name);
   const cutoff = new Date(Date.now() - TTL_MS).toISOString();
   const rows = db.query(`SELECT * FROM messages WHERE (status = 'queued' OR (status = 'claimed' AND claim_until < ?)) AND sent_at < ?`)
     .all(Date.now(), cutoff) as MsgRow[];
@@ -326,7 +343,10 @@ function parseCardName(summary: string): string | null {
 }
 
 function roleSecrets(): Record<string, string> {
-  try { return JSON.parse(readFileSync(ROLES_CONFIG, "utf8")); } catch { return {}; }
+  let raw: string;
+  try { raw = readFileSync(ROLES_CONFIG, "utf8"); } catch { return {}; }       // no file: no enrolled roles
+  try { const j = JSON.parse(raw); if (j && typeof j === "object") return j; } catch { /* fall through */ }
+  throw new HttpError(503, `role enrollment file ${ROLES_CONFIG} is unreadable; refusing to bind names until it is fixed`);
 }
 
 /** Bind `name` to `peer`. A different LIVE holder wins (409); a dead holder is retired first. An enrolled name
@@ -417,7 +437,7 @@ function wakeName(name: string | null) {
 
 // --- Mesh: siblings, auth, forwarding ---
 
-type Sibling = { node: string; addr: string; lastSeen: string; peers: number };
+type Sibling = { node: string; addr: string; lastSeen: string; peers: number; protocol?: number };
 const siblings = new Map<string, Sibling>();
 // Only explicitly configured siblings ever receive the mesh bearer. Tailscale discovery is report-only:
 // a discovered address is listed in /health so an operator can enroll it, but is never sent credentials.
@@ -468,10 +488,10 @@ async function refreshSiblings(): Promise<void> {
   const seen = new Set<string>();
   await Promise.all([...knownAddrs].map(async (addr) => {
     try {
-      const hello = await meshFetch<{ node: string; peers: number }>(addr, "/mesh/hello");
+      const hello = await meshFetch<{ node: string; peers: number; protocol?: number }>(addr, "/mesh/hello");
       if (!hello.node || hello.node === mesh.node) return;
       seen.add(hello.node);
-      siblings.set(hello.node, { node: hello.node, addr, lastSeen: nowIso(), peers: hello.peers });
+      siblings.set(hello.node, { node: hello.node, addr, lastSeen: nowIso(), peers: hello.peers, protocol: hello.protocol ?? 1 });
     } catch { /* keep previous record */ }
   }));
   for (const node of seen) {
@@ -489,7 +509,9 @@ async function remotePeers(): Promise<any[]> {
   await Promise.all([...siblings.values()].map(async (s) => {
     try {
       const peers = await meshFetch<any[]>(s.addr, "/mesh/peers", {});
-      for (const p of peers) out.push({ ...p, id: `${p.id}@${s.node}`, node: s.node, summary: `[${s.node}] ${p.summary}`.trim() });
+      for (const p of peers) out.push({ id: `${p.id}@${s.node}`, node: s.node, pid: p.pid, cwd: p.cwd, git_root: p.git_root ?? null,
+        tty: p.tty ?? null, name: p.name ?? null, summary: `[${s.node}] ${p.summary ?? ""}`.trim(), registered_at: p.registered_at,
+        last_seen: p.last_seen, legacy: p.legacy ?? !("protocol" in p) });
     } catch { /* absent */ }
   }));
   return out;
@@ -528,7 +550,10 @@ async function deliverOutboxRow(row: any): Promise<{ status: string; error?: str
   delivering.add(row.id);
   try { return await deliverOutboxRowInner(row); } finally { delivering.delete(row.id); }
 }
-async function deliverOutboxRowInner(row: any): Promise<{ status: string; error?: string }> {
+async function deliverOutboxRowInner(stale: any): Promise<{ status: string; error?: string }> {
+  const row = db.query(`SELECT * FROM outbox WHERE id = ?`).get(stale.id) as any;
+  if (!row) return { status: statusOf(stale.msg_uid).status === "dead" ? "dead" : "forwarded" }; // another attempt finished it
+  if (row.next_attempt_at > Date.now() && row.attempts > 0 && stale.attempts !== row.attempts) return { status: "queued_remote" };
   const target = row.to_name ? `name:${row.to_name}` : row.to_id;
   if (Date.now() - Date.parse(row.sent_at) > TTL_MS) {
     deadLetter(row.msg_uid, row.from_id, target, row.to_node, row.text, `node ${row.to_node} unreachable for TTL`);
@@ -552,19 +577,19 @@ async function deliverOutboxRowInner(row: any): Promise<{ status: string; error?
       return { status: "dead", error: e.message };
     }
   }
-  const payload = { from_id: row.from_id, from_name: row.from_name ?? undefined, to_id: row.to_id, to_name: row.to_name, text: row.text,
+  const v1Sibling = (siblings.get(row.to_node)?.protocol ?? 2) < 2;
+  const payload = { from_id: row.from_id, from_name: row.from_name ?? undefined,
+    to_id: row.to_name && v1Sibling ? `name:${row.to_name}` : row.to_id, to_name: row.to_name, text: row.text,
     origin: row.msg_uid, sent_at: row.sent_at };
   try {
     if (!siblings.has(row.to_node)) await refreshSiblings();
     const r = await deliverRemote(row.to_node, payload);
-    q.forward.run(row.msg_uid, row.to_node, r.msg_uid ?? null, nowIso(), row.from_id);
-    q.deleteOutbox.run(row.id);
+    db.transaction(() => { q.forward.run(row.msg_uid, row.to_node, r.msg_uid ?? null, nowIso(), row.from_id); q.deleteOutbox.run(row.id); })();
     return { status: "forwarded" };
   } catch (e: any) {
     const msg = e instanceof Error ? e.message : String(e);
     if (recipientMissing(e) || e?.code === "bad_request") {
-      deadLetter(row.msg_uid, row.from_id, target, row.to_node, row.text, `rejected by ${row.to_node}: ${msg}`);
-      q.deleteOutbox.run(row.id);
+      db.transaction(() => { deadLetter(row.msg_uid, row.from_id, target, row.to_node, row.text, `rejected by ${row.to_node}: ${msg}`); q.deleteOutbox.run(row.id); })();
       return { status: "dead", error: msg };
     }
     const delay = Math.min(OUTBOX_MAX_MS, OUTBOX_MIN_MS * 2 ** Math.min(row.attempts, 16));
@@ -622,10 +647,9 @@ function handleRegister(body: any) {
       const t = body.token ? String(body.token) : "";
       const sameInstance = !!instanceHash && !!existing.instance_hash && safeEq(instanceHash, existing.instance_hash);
       const hasToken = !!t && !!existing.token_hash && safeEq(sha256(t), existing.token_hash);
-      const credentialsCleared = !existing.token_hash; // downgrade-prep cleared them; the process re-enrolls
-      if (!sameInstance && !hasToken && !credentialsCleared)
+      if (!sameInstance && !hasToken)
         throw new HttpError(409, `pid ${body.pid} is already registered as ${existing.id}; re-registering it requires that session's token`);
-      if (sameInstance || hasToken || credentialsCleared) {
+      if (sameInstance || hasToken) {
         // Idempotent: same peer id, same mailbox; only the token rotates (the client uses the latest response).
         const token = randomBytes(24).toString("hex");
         db.run(`UPDATE peers SET token_hash = ?, instance_hash = COALESCE(?, instance_hash), last_seen = ?, protocol = 2 WHERE id = ?`,
@@ -645,6 +669,14 @@ function handleRegister(body: any) {
   q.insertPeer.run(id, body.pid, body.cwd ?? "", body.git_root ?? null, body.tty ?? null, body.summary ?? "", now, now,
     null, token ? sha256(token) : null, proto, instanceHash);
   const peer = q.peer.get(id) as PeerRow;
+  if (instanceHash) {
+    db.transaction(() => {
+      db.run(`UPDATE messages SET to_id = ?, claim_until = NULL, status = CASE WHEN status = 'claimed' THEN 'queued' ELSE status END
+        WHERE status IN ('queued','claimed') AND to_id IN (SELECT peer_id FROM retired_instances WHERE instance_hash = ?)`, [id, instanceHash]);
+      db.run(`DELETE FROM retired_instances WHERE instance_hash = ?`, [instanceHash]);
+    })();
+  }
+  db.run(`DELETE FROM retired_instances WHERE retired_at < ?`, [new Date(Date.now() - TTL_MS).toISOString()]);
   let name: string | null = null;
   let name_error: string | undefined;
   const wanted = body.name ? String(body.name).toLowerCase() : parseCardName(body.summary ?? "");
@@ -841,7 +873,7 @@ async function handleMesh(req: Request, path: string): Promise<Response> {
         return Response.json({ ok: true, msg_uid: r.msg_uid, duplicate: r.duplicate });
       } catch (e: any) {
         const status = e instanceof HttpError ? e.status : 500;
-        return Response.json({ ok: false, error: e.message, code: status === 404 ? "recipient_not_found" : undefined }, { status });
+        return Response.json({ ok: false, error: e.message, code: status === 404 ? "recipient_not_found" : status === 400 ? "bad_request" : undefined }, { status });
       }
     }
     case "/mesh/status": {
