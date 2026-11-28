@@ -1,582 +1,318 @@
 #!/usr/bin/env bun
 /**
- * claude-peers MCP server
+ * claude-peers MCP server — PROTOCOL 2 client (reliability candidate).
  *
- * Spawned by Claude Code as a stdio MCP server (one per instance).
- * Connects to the shared broker daemon for peer discovery and messaging.
- * Declares claude/channel capability to push inbound messages immediately.
- *
- * Usage:
- *   claude --dangerously-load-development-channels server:claude-peers
- *
- * With .mcp.json:
- *   { "claude-peers": { "command": "bun", "args": ["./server.ts"] } }
+ * One per Claude Code / Codex session (stdio MCP). Talks to the local broker.
+ * Changes vs the v1 fleet server:
+ *   - registers as protocol 2 and keeps a per-session token (mailbox reads, acks and sends need it);
+ *   - binds a stable NAME (env CLAUDE_PEERS_NAME, or the role card `name=<slug>` in set_summary) so
+ *     mail addressed to `name:<slug>` survives this session restarting;
+ *   - at-least-once inbound: poll claims, the server ACKs only after the message has been handed to the
+ *     agent (channel push to a channel-capable client, or check_messages); duplicates are suppressed by
+ *     msg_uid; sends carry a client_msg_id and are retried idempotently on network errors;
+ *   - tools: message_status (SENT/DELIVERED/ACKNOWLEDGED/COMPLETED/DEAD) and complete_message;
+ *   - re-registers (same name) if the broker forgot this session (e.g. its DB was reset).
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import {
-  ListToolsRequestSchema,
-  CallToolRequestSchema,
-} from "@modelcontextprotocol/sdk/types.js";
-import type {
-  PeerId,
-  Peer,
-  RegisterResponse,
-  PollMessagesResponse,
-  Message,
-} from "./shared/types.ts";
-import {
-  generateSummary,
-  getGitBranch,
-  getRecentFiles,
-} from "./shared/summarize.ts";
-
-// --- Configuration ---
+import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { randomUUID } from "node:crypto";
+import { generateSummary, getGitBranch, getRecentFiles } from "./shared/summarize.ts";
 
 const BROKER_PORT = parseInt(process.env.CLAUDE_PEERS_PORT ?? "7899", 10);
 const BROKER_HOST = process.env.CLAUDE_PEERS_BROKER_HOST ?? "127.0.0.1";
 const BROKER_URL = `http://${BROKER_HOST}:${BROKER_PORT}`;
-const POLL_INTERVAL_MS = 1000;
+const POLL_INTERVAL_MS = parseInt(process.env.CLAUDE_PEERS_POLL_MS ?? "1000", 10);
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const BROKER_SCRIPT = new URL("./broker.ts", import.meta.url).pathname;
+const SEEN_MAX = 5000;
 
-// --- Broker communication ---
+type InMsg = { id: number; msg_uid: string; from_id: string; to_name?: string | null; text: string; sent_at: string; attempt?: number };
 
-async function brokerFetch<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(`${BROKER_URL}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`Broker error (${path}): ${res.status} ${err}`);
+let myId: string | null = null;
+let myToken: string | null = null;
+let myName: string | null = (process.env.CLAUDE_PEERS_NAME ?? "").toLowerCase() || null;
+let myCwd = process.cwd();
+let myGitRoot: string | null = null;
+let myTty: string | null = null;
+let mySummary = "";
+const seen = new Set<string>();     // msg_uids already handed to the agent (duplicate suppression)
+const buffered: InMsg[] = [];        // claimed but not yet handed over (client without channel push)
+
+function log(msg: string) { console.error(`[claude-peers] ${msg}`); }
+
+class BrokerError extends Error { constructor(public status: number, msg: string) { super(msg); } }
+
+async function brokerFetch<T>(path: string, body: Record<string, unknown>, opts: { auth?: boolean; retries?: number } = {}): Promise<T> {
+  const auth = opts.auth !== false;
+  const retries = opts.retries ?? 0;
+  let reRegistered = false;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries + (reRegistered ? 1 : 0); attempt++) {
+    // Rebuild every attempt: after a re-registration our id and token are new.
+    const b: Record<string, unknown> = { ...body };
+    if (auth && reRegistered) { if ("id" in b) b.id = myId; if ("from_id" in b) b.from_id = myId; }
+    if (auth && myId) b.token = myToken ?? undefined;
+    try {
+      const res = await fetch(`${BROKER_URL}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(auth && myToken ? { Authorization: `Bearer ${myToken}` } : {}) },
+        body: JSON.stringify(b),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const text = await res.text();
+      let json: any = {};
+      try { json = text ? JSON.parse(text) : {}; } catch { json = { error: text }; }
+      if (!res.ok) throw new BrokerError(res.status, `Broker error (${path}): ${res.status} ${json?.error ?? text}`);
+      return json as T;
+    } catch (e) {
+      lastErr = e;
+      if (e instanceof BrokerError) {
+        const aboutMe = !!myId && (e.message.includes(`Peer ${myId} not found`) || e.message.includes(`peer token required for ${myId}`));
+        if ((e.status === 403 || e.status === 404) && aboutMe && path !== "/register" && auth && !reRegistered) {
+          await reRegister(`broker answered ${e.status} on ${path}`);
+          reRegistered = true;
+          continue;
+        }
+        throw e;
+      }
+      await new Promise((r) => setTimeout(r, 300 * (attempt + 1))); // network error: idempotent retry
+    }
   }
-  return res.json() as Promise<T>;
+  throw lastErr;
 }
 
 async function isBrokerAlive(): Promise<boolean> {
-  try {
-    const res = await fetch(`${BROKER_URL}/health`, { signal: AbortSignal.timeout(2000) });
-    return res.ok;
-  } catch {
-    return false;
-  }
+  try { return (await fetch(`${BROKER_URL}/health`, { signal: AbortSignal.timeout(2000) })).ok; } catch { return false; }
 }
 
 async function ensureBroker(): Promise<void> {
-  if (await isBrokerAlive()) {
-    log("Broker already running");
-    return;
-  }
-
+  if (await isBrokerAlive()) return;
   log("Starting broker daemon...");
-  const proc = Bun.spawn(["bun", BROKER_SCRIPT], {
-    stdio: ["ignore", "ignore", "inherit"],
-    // Detach so the broker survives if this MCP server exits
-    // On macOS/Linux, the broker will keep running
-  });
-
-  // Unref so this process can exit without waiting for the broker
+  const proc = Bun.spawn([process.execPath, BROKER_SCRIPT], { stdio: ["ignore", "ignore", "inherit"] });
   proc.unref();
-
-  // Wait for it to come up
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 200));
-    if (await isBrokerAlive()) {
-      log("Broker started");
-      return;
-    }
+    if (await isBrokerAlive()) return;
   }
   throw new Error("Failed to start broker daemon after 6 seconds");
 }
 
-// --- Utility ---
-
-function log(msg: string) {
-  // MCP stdio servers must only use stderr for logging (stdout is the MCP protocol)
-  console.error(`[claude-peers] ${msg}`);
-}
-
 async function getGitRoot(cwd: string): Promise<string | null> {
   try {
-    const proc = Bun.spawn(["git", "rev-parse", "--show-toplevel"], {
-      cwd,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
+    const proc = Bun.spawn(["git", "rev-parse", "--show-toplevel"], { cwd, stdout: "pipe", stderr: "ignore" });
     const text = await new Response(proc.stdout).text();
-    const code = await proc.exited;
-    if (code === 0) {
-      return text.trim();
-    }
-  } catch {
-    // not a git repo
-  }
-  return null;
+    return (await proc.exited) === 0 ? text.trim() : null;
+  } catch { return null; }
 }
 
 function getTty(): string | null {
   try {
-    // Try to get the parent's tty from the process tree
-    const ppid = process.ppid;
-    if (ppid) {
-      const proc = Bun.spawnSync(["ps", "-o", "tty=", "-p", String(ppid)]);
-      const tty = new TextDecoder().decode(proc.stdout).trim();
-      if (tty && tty !== "?" && tty !== "??") {
-        return tty;
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return null;
+    const proc = Bun.spawnSync(["ps", "-o", "tty=", "-p", String(process.ppid)]);
+    const tty = new TextDecoder().decode(proc.stdout).trim();
+    return tty && tty !== "?" && tty !== "??" ? tty : null;
+  } catch { return null; }
 }
 
-// --- State ---
+let registering: Promise<void> | null = null;
+async function register(): Promise<void> {
+  const reg = await brokerFetch<{ id: string; token: string | null; name: string | null; name_error?: string; protocol?: number }>(
+    "/register", { pid: process.pid, cwd: myCwd, git_root: myGitRoot, tty: myTty, summary: mySummary, protocol: 2, name: myName ?? undefined },
+    { auth: false, retries: 3 });
+  myId = reg.id;
+  myToken = reg.token;
+  if (reg.name) myName = reg.name;
+  if (reg.name_error) log(`name not bound: ${reg.name_error}`);
+  if (!reg.token) log("WARNING: broker is protocol 1 — running without tokens/acks (old broker)");
+  log(`Registered as peer ${myId}${myName ? ` (name ${myName})` : ""}`);
+}
+async function reRegister(why: string) {
+  if (!registering) registering = (async () => { log(`re-registering: ${why}`); myId = null; myToken = null; await register(); })()
+    .finally(() => { registering = null; });
+  await registering;
+}
 
-let myId: PeerId | null = null;
-// Messages the poll loop pulled from the broker but the client may not have shown: Claude Code
-// only renders notifications/claude/channel when launched with
-// `--dangerously-load-development-channels server:claude-peers`. Without it the push is silently
-// discarded and the broker has already marked the row delivered — the message is LOST. So every
-// pushed message is also kept here until check_messages hands it over (fix 2026-09-19, CHARLIE).
-const undelivered: Message[] = [];
-const UNDELIVERED_MAX = 500;
 function clientHasChannel(): boolean {
-  const caps = (mcp as unknown as { getClientCapabilities?: () => Record<string, unknown> | undefined })
-    .getClientCapabilities?.();
+  const caps = (mcp as unknown as { getClientCapabilities?: () => Record<string, unknown> | undefined }).getClientCapabilities?.();
   const exp = (caps?.experimental ?? {}) as Record<string, unknown>;
   return "claude/channel" in exp;
 }
-let myCwd = process.cwd();
-let myGitRoot: string | null = null;
 
-// --- MCP Server ---
+async function ack(ids: (number | string)[]) {
+  if (!ids.length || !myToken) return;
+  try { await brokerFetch("/ack", { id: myId, msg_ids: ids }, { retries: 2 }); }
+  catch (e) { log(`ack failed (will be redelivered and de-duplicated): ${String(e)}`); }
+}
+
+/** Returns only messages not seen before; remembers them. */
+function fresh(msgs: InMsg[]): InMsg[] {
+  const out: InMsg[] = [];
+  for (const m of msgs) {
+    const key = m.msg_uid ?? String(m.id);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (seen.size > SEEN_MAX) seen.delete(seen.values().next().value as string);
+    out.push(m);
+  }
+  return out;
+}
+
+// --- MCP ---
 
 const mcp = new Server(
-  { name: "claude-peers", version: "0.1.0" },
+  { name: "claude-peers", version: "2.0.0-rc1" },
   {
-    capabilities: {
-      experimental: { "claude/channel": {} },
-      tools: {},
-    },
-    instructions: `You are connected to the claude-peers network. Other Claude Code instances on this machine can see you and send you messages.
+    capabilities: { experimental: { "claude/channel": {} }, tools: {} },
+    instructions: `You are connected to the claude-peers network (Claude Code and Codex sessions on this and other fleet machines).
 
-IMPORTANT: When you receive a <channel source="claude-peers" ...> message, RESPOND IMMEDIATELY. Do not wait until your current task is finished. Pause what you are doing, reply to the message using send_message, then resume your work. Treat incoming peer messages like a coworker tapping you on the shoulder — answer right away, even if you're in the middle of something.
+When you receive a <channel source="claude-peers" ...> message, RESPOND IMMEDIATELY: pause, reply with send_message to its from_id, then resume.
 
-Read the from_id, from_summary, and from_cwd attributes to understand who sent the message. Reply by calling send_message with their from_id.
+Addressing: a peer id ("abcd1234"), a peer on another machine ("abcd1234@bravo"), or a stable role name ("name:mira-sprint-coordinator", optionally "@node"). Prefer names: mail to a name waits for that role's next session if the current one restarts.
 
-Available tools:
-- list_peers: Discover other Claude Code instances (scope: machine/directory/repo)
-- send_message: Send a message to another instance by ID
-- set_summary: Set a 1-2 sentence summary of what you're working on (visible to other peers)
-- check_messages: Manually check for new messages
+Delivery is tracked: send_message returns a msg_uid; message_status shows SENT → DELIVERED → ACKNOWLEDGED → COMPLETED (or DEAD with a reason). When you finish the work a message asked for, call complete_message with its msg_uid.
 
-When you start, proactively call set_summary to describe what you're working on. This helps other instances understand your context.`,
-  }
+Tools: list_peers, send_message, set_summary, check_messages, message_status, complete_message.
+Put your role card in set_summary, including "name=<slug>", so others can address you by name.`,
+  },
 );
 
-// --- Tool definitions ---
-
 const TOOLS = [
-  {
-    name: "list_peers",
-    description:
-      "List other Claude Code instances running on this machine. Returns their ID, working directory, git repo, and summary.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        scope: {
-          type: "string" as const,
-          enum: ["machine", "directory", "repo"],
-          description:
-            'Scope of peer discovery. "machine" = all instances on this computer. "directory" = same working directory. "repo" = same git repository (including worktrees or subdirectories).',
-        },
-      },
-      required: ["scope"],
-    },
-  },
-  {
-    name: "send_message",
-    description:
-      "Send a message to another Claude Code instance by peer ID. The message will be pushed into their session immediately via channel notification.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        to_id: {
-          type: "string" as const,
-          description: "The peer ID of the target Claude Code instance (from list_peers)",
-        },
-        message: {
-          type: "string" as const,
-          description: "The message to send",
-        },
-      },
-      required: ["to_id", "message"],
-    },
-  },
-  {
-    name: "set_summary",
-    description:
-      "Set a brief summary (1-2 sentences) of what you are currently working on. This is visible to other Claude Code instances when they list peers.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        summary: {
-          type: "string" as const,
-          description: "A 1-2 sentence summary of your current work",
-        },
-      },
-      required: ["summary"],
-    },
-  },
-  {
-    name: "check_messages",
-    description:
-      "Manually check for new messages from other Claude Code instances. Messages are normally pushed automatically via channel notifications, but you can use this as a fallback.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {},
-    },
-  },
+  { name: "list_peers", description: "List reachable Claude Code / Codex sessions (this machine or the whole mesh). Shows id, node, name, cwd, summary.",
+    inputSchema: { type: "object" as const, properties: { scope: { type: "string" as const, enum: ["machine", "directory", "repo"] } }, required: ["scope"] } },
+  { name: "send_message", description: "Send a message to a peer by id, id@node, or name:<role>[@node]. Returns a msg_uid you can track with message_status.",
+    inputSchema: { type: "object" as const, properties: { to_id: { type: "string" as const, description: "peer id, id@node, or name:<role>[@node]" },
+      message: { type: "string" as const } }, required: ["to_id", "message"] } },
+  { name: "set_summary", description: "Set your status/role card (visible to peers). Include name=<slug> to claim a stable name.",
+    inputSchema: { type: "object" as const, properties: { summary: { type: "string" as const } }, required: ["summary"] } },
+  { name: "check_messages", description: "Fetch new messages (normally pushed automatically). Each shows its msg_uid.",
+    inputSchema: { type: "object" as const, properties: {} } },
+  { name: "message_status", description: "Delivery state of messages you sent: sent, delivered, acknowledged, completed, queued_remote, forwarded, dead (+reason).",
+    inputSchema: { type: "object" as const, properties: { msg_uids: { type: "array" as const, items: { type: "string" as const } } }, required: ["msg_uids"] } },
+  { name: "complete_message", description: "Mark a message you received as COMPLETED (the work it asked for is done). The sender can see this via message_status.",
+    inputSchema: { type: "object" as const, properties: { msg_uid: { type: "string" as const }, note: { type: "string" as const } }, required: ["msg_uid"] } },
 ];
 
-// --- Tool handlers ---
+const text = (t: string, isError = false) => ({ content: [{ type: "text" as const, text: t }], ...(isError ? { isError: true } : {}) });
+const fmt = (m: InMsg) => `From ${m.from_id} (${m.sent_at}) [msg_uid ${m.msg_uid}]${m.attempt && m.attempt > 1 ? ` (redelivery #${m.attempt})` : ""}:\n${m.text}`;
 
-mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: TOOLS,
-}));
+mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
 mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
-  const { name, arguments: args } = req.params;
-
-  switch (name) {
-    case "list_peers": {
-      const scope = (args as { scope: string }).scope as "machine" | "directory" | "repo";
-      try {
-        const peers = await brokerFetch<Peer[]>("/list-peers", {
-          scope,
-          cwd: myCwd,
-          git_root: myGitRoot,
-          exclude_id: myId,
-        });
-
-        if (peers.length === 0) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: `No other Claude Code instances found (scope: ${scope}).`,
-              },
-            ],
-          };
-        }
-
-        const lines = peers.map((p) => {
-          const parts = [
-            `ID: ${p.id}`,
-            `PID: ${p.pid}`,
-            `CWD: ${p.cwd}`,
-          ];
-          if (p.git_root) parts.push(`Repo: ${p.git_root}`);
-          if (p.tty) parts.push(`TTY: ${p.tty}`);
-          if (p.summary) parts.push(`Summary: ${p.summary}`);
-          parts.push(`Last seen: ${p.last_seen}`);
-          return parts.join("\n  ");
-        });
-
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Found ${peers.length} peer(s) (scope: ${scope}):\n\n${lines.join("\n\n")}`,
-            },
-          ],
-        };
-      } catch (e) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Error listing peers: ${e instanceof Error ? e.message : String(e)}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-    }
-
-    case "send_message": {
-      const { to_id, message } = args as { to_id: string; message: string };
-      if (!myId) {
-        return {
-          content: [{ type: "text" as const, text: "Not registered with broker yet" }],
-          isError: true,
-        };
-      }
-      try {
-        const result = await brokerFetch<{ ok: boolean; error?: string; queued?: boolean }>("/send-message", {
-          from_id: myId,
-          to_id,
-          text: message,
-        });
-        if (!result.ok) {
-          return {
-            content: [{ type: "text" as const, text: `Failed to send: ${result.error}` }],
-            isError: true,
-          };
-        }
-        if (result.queued) {
-          // Mesh store-and-forward: the peer's node is not reachable right now. The
-          // broker retries until it is; the message is durable, not delivered.
-          return {
-            content: [{ type: "text" as const, text: `Message queued for peer ${to_id} — its node is not reachable right now; the broker will deliver it when the node answers.` }],
-          };
-        }
-        return {
-          content: [{ type: "text" as const, text: `Message sent to peer ${to_id}` }],
-        };
-      } catch (e) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Error sending message: ${e instanceof Error ? e.message : String(e)}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-    }
-
-    case "set_summary": {
-      const { summary } = args as { summary: string };
-      if (!myId) {
-        return {
-          content: [{ type: "text" as const, text: "Not registered with broker yet" }],
-          isError: true,
-        };
-      }
-      try {
-        await brokerFetch("/set-summary", { id: myId, summary });
-        return {
-          content: [{ type: "text" as const, text: `Summary updated: "${summary}"` }],
-        };
-      } catch (e) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Error setting summary: ${e instanceof Error ? e.message : String(e)}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-    }
-
-    case "check_messages": {
-      if (!myId) {
-        return {
-          content: [{ type: "text" as const, text: "Not registered with broker yet" }],
-          isError: true,
-        };
-      }
-      try {
-        const result = await brokerFetch<PollMessagesResponse>("/poll-messages", { id: myId });
-        result.messages = [...undelivered.splice(0), ...result.messages];
-        if (result.messages.length === 0) {
-          return {
-            content: [{ type: "text" as const, text: "No new messages." }],
-          };
-        }
-        const lines = result.messages.map(
-          (m) => `From ${m.from_id} (${m.sent_at}):\n${m.text}`
-        );
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `${result.messages.length} new message(s):\n\n${lines.join("\n\n---\n\n")}`,
-            },
-          ],
-        };
-      } catch (e) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Error checking messages: ${e instanceof Error ? e.message : String(e)}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-    }
-
-    default:
-      throw new Error(`Unknown tool: ${name}`);
-  }
-});
-
-// --- Polling loop for inbound messages ---
-
-async function pollAndPushMessages() {
-  if (!myId) return;
-
+  const { name, arguments: args } = req.params as { name: string; arguments: any };
+  if (!myId && name !== "list_peers") return text("Not registered with broker yet", true);
   try {
-    const result = await brokerFetch<PollMessagesResponse>("/poll-messages", { id: myId });
-
-    for (const msg of result.messages) {
-      // Look up the sender's info for context
-      let fromSummary = "";
-      let fromCwd = "";
-      try {
-        const peers = await brokerFetch<Peer[]>("/list-peers", {
-          scope: "machine",
-          cwd: myCwd,
-          git_root: myGitRoot,
-        });
-        const sender = peers.find((p) => p.id === msg.from_id);
-        if (sender) {
-          fromSummary = sender.summary;
-          fromCwd = sender.cwd;
-        }
-      } catch {
-        // Non-critical, proceed without sender info
+    switch (name) {
+      case "list_peers": {
+        const peers = await brokerFetch<any[]>("/list-peers", { scope: args?.scope ?? "machine", cwd: myCwd, git_root: myGitRoot, exclude_id: myId }, { auth: false });
+        if (!peers.length) return text(`No other sessions found (scope: ${args?.scope}).`);
+        return text(`Found ${peers.length} peer(s):\n\n` + peers.map((p) => [`ID: ${p.id}`, p.name ? `Name: name:${p.name}${p.node ? `@${p.node}` : ""}` : null,
+          `Node: ${p.node ?? "?"}`, `CWD: ${p.cwd}`, p.summary ? `Summary: ${p.summary}` : null, `Last seen: ${p.last_seen}`, p.legacy ? "Client: legacy (v1)" : null]
+          .filter(Boolean).join("\n  ")).join("\n\n"));
       }
-
-      // Push as channel notification — this is what makes it immediate
-      await mcp.notification({
-        method: "notifications/claude/channel",
-        params: {
-          content: msg.text,
-          meta: {
-            from_id: msg.from_id,
-            from_summary: fromSummary,
-            from_cwd: fromCwd,
-            sent_at: msg.sent_at,
-          },
-        },
-      });
-
-      log(`Pushed message from ${msg.from_id}: ${msg.text.slice(0, 80)}`);
-      if (!clientHasChannel()) {
-        undelivered.push(msg);
-        if (undelivered.length > UNDELIVERED_MAX) undelivered.shift();
-        log(`Client has no claude/channel capability — buffered for check_messages (${undelivered.length} pending)`);
+      case "send_message": {
+        const r = await brokerFetch<any>("/send-message", { from_id: myId, to_id: args.to_id, text: args.message, client_msg_id: randomUUID() }, { retries: 3 });
+        if (!r.ok) return text(`Failed to send: ${r.error}`, true);
+        const how: Record<string, string> = {
+          queued: "stored in the recipient's mailbox",
+          waiting_for_name: "stored; no live session holds that name right now — it will be delivered to the next one",
+          queued_remote: "queued — that machine is not reachable right now; the broker retries with backoff",
+          forwarded: "forwarded to the recipient's machine" };
+        return text(`Sent to ${args.to_id}: ${how[r.status] ?? r.status ?? "ok"}. msg_uid ${r.msg_uid}${r.duplicate ? " (duplicate send suppressed)" : ""}`);
       }
+      case "set_summary": {
+        mySummary = String(args.summary ?? "");
+        const r = await brokerFetch<any>("/set-summary", { id: myId, summary: mySummary });
+        if (r.name) myName = r.name;
+        return text(`Summary updated.${r.name ? ` Stable name: name:${r.name}` : ""}${r.name_error ? ` (name not claimed: ${r.name_error})` : ""}`);
+      }
+      case "check_messages": {
+        const polled = await brokerFetch<{ messages: InMsg[] }>("/poll-messages", { id: myId });
+        const all = [...buffered.splice(0), ...fresh(polled.messages)];
+        await ack([...polled.messages.map((m) => m.id)]); // handed over now (dupes acked too)
+        if (!all.length) return text("No new messages.");
+        return text(`${all.length} new message(s):\n\n${all.map(fmt).join("\n\n---\n\n")}`);
+      }
+      case "message_status": {
+        const r = await brokerFetch<{ statuses: any[] }>("/message-status", { msg_ids: args.msg_uids ?? [] }, { auth: false });
+        return text(r.statuses.map((s) => `${s.msg_uid}: ${String(s.status).toUpperCase()}${s.node ? ` @${s.node}` : ""}${s.detail ? ` — ${s.detail}` : ""}${s.at ? ` (${s.at})` : ""}`).join("\n"));
+      }
+      case "complete_message": {
+        const r = await brokerFetch<any>("/complete", { id: myId, msg_id: args.msg_uid, note: args.note });
+        return text(r.ok ? `Marked ${args.msg_uid} COMPLETED.` : `Could not complete ${args.msg_uid}: ${r.error}`, !r.ok);
+      }
+      default:
+        throw new Error(`Unknown tool: ${name}`);
     }
   } catch (e) {
-    // Broker might be down temporarily, don't crash
-    log(`Poll error: ${e instanceof Error ? e.message : String(e)}`);
+    return text(`Error (${name}): ${e instanceof Error ? e.message : String(e)}`, true);
   }
-}
+});
 
-// --- Startup ---
+// --- Inbound loop: claim → hand over → ack ---
+
+let polling = false;
+async function pollAndPush() {
+  if (!myId || polling) return;
+  polling = true;
+  try {
+    const r = await brokerFetch<{ messages: InMsg[] }>("/poll-messages", { id: myId });
+    if (!r.messages.length) return;
+    const handedOver: number[] = [];
+    const channel = clientHasChannel();
+    for (const m of r.messages) {
+      if (seen.has(m.msg_uid ?? String(m.id))) { handedOver.push(m.id); continue; } // duplicate: ack, do not show again
+      if (!channel) {
+        // no channel push: keep the claim alive by not acking; check_messages hands it over and acks
+        if (!buffered.some((b) => b.msg_uid === m.msg_uid)) buffered.push(m);
+        continue;
+      }
+      let fromSummary = "";
+      try {
+        const peers = await brokerFetch<any[]>("/list-peers", { scope: "machine", cwd: myCwd, git_root: myGitRoot }, { auth: false });
+        fromSummary = peers.find((p) => p.id === m.from_id)?.summary ?? "";
+      } catch { /* non-critical */ }
+      await mcp.notification({ method: "notifications/claude/channel",
+        params: { content: m.text, meta: { from_id: m.from_id, from_summary: fromSummary, sent_at: m.sent_at, msg_uid: m.msg_uid } } });
+      fresh([m]);
+      handedOver.push(m.id);
+      log(`Pushed ${m.msg_uid} from ${m.from_id}`);
+    }
+    await ack(handedOver);
+  } catch (e) {
+    log(`Poll error: ${e instanceof Error ? e.message : String(e)}`);
+  } finally { polling = false; }
+}
 
 async function main() {
-  // 1. Ensure broker is running
   await ensureBroker();
-
-  // 2. Gather context
   myCwd = process.cwd();
   myGitRoot = await getGitRoot(myCwd);
-  const tty = getTty();
-
-  log(`CWD: ${myCwd}`);
-  log(`Git root: ${myGitRoot ?? "(none)"}`);
-  log(`TTY: ${tty ?? "(unknown)"}`);
-
-  // 3. Generate initial summary via gpt-5.4-nano (non-blocking, best-effort)
-  let initialSummary = "";
+  myTty = getTty();
   const summaryPromise = (async () => {
     try {
-      const branch = await getGitBranch(myCwd);
-      const recentFiles = await getRecentFiles(myCwd);
-      const summary = await generateSummary({
-        cwd: myCwd,
-        git_root: myGitRoot,
-        git_branch: branch,
-        recent_files: recentFiles,
-      });
-      if (summary) {
-        initialSummary = summary;
-        log(`Auto-summary: ${summary}`);
-      }
-    } catch (e) {
-      log(`Auto-summary failed (non-critical): ${e instanceof Error ? e.message : String(e)}`);
-    }
+      const s = await generateSummary({ cwd: myCwd, git_root: myGitRoot, git_branch: await getGitBranch(myCwd), recent_files: await getRecentFiles(myCwd) });
+      if (s) mySummary = s;
+    } catch { /* optional */ }
   })();
-
-  // Wait briefly for summary, but don't block startup
   await Promise.race([summaryPromise, new Promise((r) => setTimeout(r, 3000))]);
+  await register();
+  if (!mySummary) summaryPromise.then(async () => { if (mySummary && myId) { try { await brokerFetch("/set-summary", { id: myId, summary: mySummary }); } catch { /* */ } } });
 
-  // 4. Register with broker
-  const reg = await brokerFetch<RegisterResponse>("/register", {
-    pid: process.pid,
-    cwd: myCwd,
-    git_root: myGitRoot,
-    tty,
-    summary: initialSummary,
-  });
-  myId = reg.id;
-  log(`Registered as peer ${myId}`);
-
-  // If summary generation is still running, update it when done
-  if (!initialSummary) {
-    summaryPromise.then(async () => {
-      if (initialSummary && myId) {
-        try {
-          await brokerFetch("/set-summary", { id: myId, summary: initialSummary });
-          log(`Late auto-summary applied: ${initialSummary}`);
-        } catch {
-          // Non-critical
-        }
-      }
-    });
-  }
-
-  // 5. Connect MCP over stdio
   await mcp.connect(new StdioServerTransport());
-  log("MCP connected");
+  const pollTimer = setInterval(pollAndPush, POLL_INTERVAL_MS);
+  const hb = setInterval(async () => { if (myId) { try { await brokerFetch("/heartbeat", { id: myId }); } catch { /* */ } } }, HEARTBEAT_INTERVAL_MS);
 
-  // 6. Start polling for inbound messages
-  const pollTimer = setInterval(pollAndPushMessages, POLL_INTERVAL_MS);
-
-  // 7. Start heartbeat
-  const heartbeatTimer = setInterval(async () => {
-    if (myId) {
-      try {
-        await brokerFetch("/heartbeat", { id: myId });
-      } catch {
-        // Non-critical
-      }
-    }
-  }, HEARTBEAT_INTERVAL_MS);
-
-  // 8. Clean up on exit
   const cleanup = async () => {
-    clearInterval(pollTimer);
-    clearInterval(heartbeatTimer);
-    if (myId) {
-      try {
-        await brokerFetch("/unregister", { id: myId });
-        log("Unregistered from broker");
-      } catch {
-        // Best effort
-      }
-    }
+    clearInterval(pollTimer); clearInterval(hb);
+    // Unregister keeps our mail: a named session's mail waits for its successor.
+    if (myId) { try { await brokerFetch("/unregister", { id: myId }); } catch { /* best effort */ } }
     process.exit(0);
   };
-
   process.on("SIGINT", cleanup);
   process.on("SIGTERM", cleanup);
+  // Exit when the parent (Claude Code / Codex) goes away — avoids orphan servers holding claims.
+  setInterval(() => { try { process.kill(process.ppid, 0); } catch { void cleanup(); } }, 10_000);
 }
 
-main().catch((e) => {
-  log(`Fatal: ${e instanceof Error ? e.message : String(e)}`);
-  process.exit(1);
-});
+main().catch((e) => { log(`Fatal: ${e instanceof Error ? e.message : String(e)}`); process.exit(1); });
